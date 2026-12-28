@@ -62,6 +62,10 @@ The BUILD.txt file is a text file that is included in Windows archived files tha
 | 808squigg's Fidelity on Hustler, build 5, after Kelvaroq-Resurrectum build 21, sov87 and Hyperport (GPL-3.0-or-later) | `shaders/replace/lamp-rays/` | Lamp shadows with every pixel's own rays for Ray Reconstruction |
 | 808squigg's Fidelity on Hustler (GPL-3.0-or-later) | `crates/larp-settings-core/src/guide.rs`, `crates/larp-ingame-ui/src/settings.rs` | Which of the title's settings nothing reads and which levels are alike; its launcher as the model for the pages |
 | Beer 0.15.5 (GPL-3.0-or-later) | `crates/larp-settings-core/src/guide.rs` | The measured costs of the upscaler's modes and of Ray Reconstruction |
+| Tequila 0.8.2-rc3, mayathaim-hue (GPL-3.0-or-later) | `apps/larp/src/steady_areas.rs` | Places that scripts name now and then stay named in between |
+| Darner, trustno1-coder, and Tequila 0.8.2-rc3 (GPL-3.0-or-later) | `apps/larp/src/object_room.rs` | More places for the things that are there in full |
+| Fidelity on Hustler, 808squigg (GPL-3.0-or-later) | `crates/larp-shader/src/emit/lower.rs` (`fi_quad_branches`) | Swaps between the pixels of a block behind a branch |
+| Lilium's RCAS as RenoDX's mods have it (`lilium_rcas.hlsl` in [`clshortfuse/renodx`](https://github.com/clshortfuse/renodx), `MIT`), after AMD's FSR 1 (`MIT`) | `crates/larp-gpu/src/rcas/RCAS_Main.hlsl`, `sharpen.rs` | The sharpening of the upscaled picture, in place of FidelityFX CAS |
 
 ## Reproducing a release from source
 

@@ -867,6 +867,9 @@ pub(crate) struct Counts {
     /// Evaluates that took a layer from the frame just before.
     pub frame_before: u64,
     pub predicated_captures: u64,
+    /// [`NO_LAYOUT_BY`]: shared memory, given up, not said.
+    pub water_no_layout: [u64; 3],
+    pub glass_no_layout: [u64; 3],
 }
 
 static WATER_CAPTURED: AtomicU64 = AtomicU64::new(0);
@@ -905,6 +908,8 @@ pub(crate) fn counts() -> Counts {
         ring_miss: RING_MISS.load(Relaxed),
         frame_before: FRAME_BEFORE.load(Relaxed),
         predicated_captures: PREDICATED_CAPTURES.load(Relaxed),
+        water_no_layout: NO_LAYOUT_BY[0].each_ref().map(|n| n.load(Relaxed)),
+        glass_no_layout: NO_LAYOUT_BY[1].each_ref().map(|n| n.load(Relaxed)),
     }
 }
 
@@ -995,9 +1000,29 @@ fn owners_of<'a>(
     Some(request)
 }
 
+/// Why a layer's texture had no defined layout, for water and glass: it lies in memory shared with others (such a one is
+/// never read, [`TitleView::facts`]), the title gave it up (undefined), or no barrier so far has said its layout. What
+/// would mend it is another thing for each (Beer 0.15.5 has the first and the last).
+static NO_LAYOUT_BY: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+fn why_no_layout(shared: bool, layout: Option<u32>) -> usize {
+    match (shared, layout) {
+        (true, _) => 0,
+        (false, Some(_)) => 1,
+        (false, None) => 2,
+    }
+}
+
 fn check_read(list: &HostList, request: Request<'_>, no_layout: &'static str) -> Result<(), &'static str> {
-    plan_access(&[request.facts(list)]).map(|_| ()).map_err(|why| {
-        if why == "a raw reflection surface has no defined layout" { no_layout } else { why }
+    let facts = request.facts(list);
+    plan_access(&[facts]).map(|_| ()).map_err(|why| {
+        if why == "a raw reflection surface has no defined layout" {
+            let layer = usize::from(!no_layout.starts_with("water"));
+            NO_LAYOUT_BY[layer][why_no_layout(request.view.copy.pooled(), facts.layout)].fetch_add(1, Relaxed);
+            no_layout
+        } else {
+            why
+        }
     })
 }
 
@@ -1200,6 +1225,12 @@ mod tests {
             writable: true,
             layout: Some(layout),
         }
+    }
+
+    #[test]
+    fn a_missing_layout_is_told_by_its_reason() {
+        let undefined = Some(barriers::LAYOUT_UNDEFINED);
+        assert_eq!([(true, None), (true, undefined), (false, undefined), (false, None)].map(|(shared, layout)| why_no_layout(shared, layout)), [0, 0, 1, 2]);
     }
 
     #[test]

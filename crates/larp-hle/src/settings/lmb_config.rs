@@ -1581,7 +1581,8 @@ fn forced_sync_interval(value: Option<&LmbValue>) -> Option<u32> {
 pub(super) fn sharpen_mode_choice(raw: &str) -> Option<&'static str> {
     Some(match raw.trim().to_ascii_lowercase().as_str() {
         "nis" | "nvidia" | "default" => "nis",
-        "cas" | "fidelityfx" | "ffx" => "cas",
+        // (RCAS by its older word, which files and launchers have: `larp_gpu::sharpen::Mode::Rcas`)
+        "cas" | "rcas" | "fidelityfx" | "ffx" => "cas",
         _ => return None,
     })
 }
@@ -2744,7 +2745,7 @@ mod tests {
         assert_eq!(doc.get_str("display", "window_mode").as_deref(), Some("borderless"));
         assert_eq!(doc.get_str("controls", "pad_first_person").as_deref(), Some("off"));
         assert_eq!(doc.get_bool("controls", "ds_haptics"), Some(true));
-        for (raw, expected) in [("NIS", Some("nis")), (" fidelityfx ", Some("cas")), ("xess", None)] {
+        for (raw, expected) in [("NIS", Some("nis")), (" fidelityfx ", Some("cas")), ("RCAS", Some("cas")), ("xess", None)] {
             assert_eq!(sharpen_mode_choice(raw), expected);
         }
     }

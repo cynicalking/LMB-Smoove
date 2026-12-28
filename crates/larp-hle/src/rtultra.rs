@@ -556,6 +556,51 @@ unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
     }
 }
 
+/// Through how many holes in cards (leaves, fences) a mirrored ray goes at the most, in each of the table's rows but the
+/// lowest, which has none: the place, the title's number and ours. Both count from 50 m on. The
+/// title's 1 makes the second card on the way a solid plate, so a bush across the water was a heap of them. (Nearer it has 3
+/// and 4, which are left as they are.) Which rays look
+/// at all is said where they are made (for water: `larp-shader`'s `by_hash/code.rs`). From LarpSandwich Native
+/// (`engine/ray_bodies.rs`, GPL-3.0-or-later), with one more for the second.
+const LEAF_HOLES: [(usize, u32, u32); 2] = [(0xC4, 1, 3), (0xC8, 1, 3)];
+static LEAF_HOLES_TOLD: AtomicBool = AtomicBool::new(false);
+
+fn leaf_holes_asked(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no" | "title"))
+}
+
+/// Puts [`LEAF_HOLES`] into the rows that hold the title's numbers, all of them; another row is left alone. The title
+/// writes the rows when its settings are made anew. How many rows hold ours now.
+///
+/// # Safety
+/// `base` is the mapped title image, or memory laid out like it.
+unsafe fn leaf_holes(base: usize) -> usize {
+    (1..4)
+        .filter(|row| {
+            let row = ROWS + row * ROW;
+            // SAFETY: by contract: numbers of the table.
+            unsafe {
+                let holds = |which: fn(&(usize, u32, u32)) -> u32| LEAF_HOLES.iter().all(|n| read::<u32>(base, row + n.0) == which(n));
+                if holds(|n| n.1) {
+                    LEAF_HOLES.iter().for_each(|n| write(base, row + n.0, n.2));
+                }
+                holds(|n| n.2)
+            }
+        })
+        .count()
+}
+
+unsafe fn keep_leaf_holes(base: usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| leaf_holes_asked(std::env::var("LARP_LEAF_HOLES").ok().as_deref())) {
+        return;
+    }
+    let rows = unsafe { leaf_holes(base) };
+    if rows > 0 && !LEAF_HOLES_TOLD.swap(true, Relaxed) {
+        tracing::info!(rows, "reflections: rays look through more leaves before a card is solid (LARP_LEAF_HOLES=off: the title's numbers)");
+    }
+}
+
 unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
     if crate::rrtitle::armed() {
         return unsafe { on_sr_reset_armed(BASE.load(Relaxed)) };
@@ -584,7 +629,10 @@ unsafe fn on_sr_reset_armed(base: usize) {
 unsafe extern "C" fn on_sr_frame_update(_regs: *mut larp_loader::callhook::Regs) {
     let base = BASE.load(Relaxed);
     if base != 0 {
-        unsafe { sync_upscale(base) };
+        unsafe {
+            sync_upscale(base);
+            keep_leaf_holes(base);
+        }
     }
 }
 
@@ -970,6 +1018,26 @@ mod tests {
         let (kept, weight, rest) = history(Some(" 0.98 "));
         assert!((kept - 0.98).abs() < 1e-5 && (weight - 7.18).abs() < 0.01 && rest.iter().zip(SHORT_GI.2).zip(STOCK_GI.2).all(|((n, short), stock)| (short..=stock).contains(n)));
         assert_eq!((history(Some("0.5")), history(Some("2")), history(Some("nan"))), (SHORT_GI, STOCK_GI, STOCK_GI));
+    }
+
+    #[test]
+    fn rays_go_through_more_leaves_and_a_row_with_other_numbers_is_left_alone() {
+        let mut image = vec![0u32; (ROWS + 5 * ROW) / 4];
+        let at = |row: usize, place: usize| (ROWS + row * ROW + place) / 4;
+        for row in 1..4 {
+            LEAF_HOLES.iter().for_each(|n| image[at(row, n.0)] = n.1);
+            image[at(row, 0xCC)] = 4;
+        }
+        image[at(2, 0xC8)] = 2;
+        let base = image.as_mut_ptr() as usize;
+        // SAFETY: memory of this test's own, laid out like the title's.
+        assert_eq!(unsafe { [leaf_holes(base), leaf_holes(base)] }, [2, 2]);
+        for row in [1, 3] {
+            assert!(LEAF_HOLES.iter().all(|n| image[at(row, n.0)] == n.2) && image[at(row, 0xCC)] == 4);
+        }
+        assert_eq!([0xC4, 0xC8].map(|p| image[at(2, p)]), [1, 2]);
+        assert!([0, 4].iter().all(|&row| LEAF_HOLES.iter().all(|n| image[at(row, n.0)] == 0)));
+        assert_eq!([None, Some("on"), Some(" OFF "), Some("title"), Some("0")].map(leaf_holes_asked), [true, true, false, false, false]);
     }
 
     #[test]

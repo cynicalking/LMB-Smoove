@@ -9,6 +9,10 @@
 //! `0`: one and a half and twice, for the trees of [`tree_keys::TREES`] alone, as LMB has it). It is for all that stand
 //! in the title's table of trees and plants with a full model, 801 kinds where the list has 403. The last model keeps
 //! its room, and a pass that has not the models for a factor gets the next smaller one.
+//!
+//! What is smaller than a tree gets less: with a radius under [`TREE_FROM`] at most one and a half times as far
+//! (`LARP_PLANT_DETAIL`, `1` .. `8`). In dense green most of what stands there is that small, the ground covered grows
+//! with the square of the factor, and a bush at 15 m is no larger in the picture than a palm at 70.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,6 +60,29 @@ fn asked(value: Option<&str>) -> Option<f32> {
         Some(v) => Some(v.parse().ok().filter(|n: &f32| n.is_finite() && *n > 0.0).unwrap_or(ULTRA).clamp(1.5, 8.0)),
         None => Some(ULTRA),
     }
+}
+
+/// The radius from which on a plant counts as a tree, in metres: some 5 m tall.
+const TREE_FROM: f32 = 3.0;
+const PLANTS: f32 = 1.5;
+/// In a thing: the radius of the sphere round it (the collector of the ray-traced scenes reads it there too,
+/// title+0x32635f6).
+const RADIUS: usize = 0xF0;
+
+/// The largest factor for what is smaller than a tree, by `LARP_PLANT_DETAIL`.
+fn plants_asked(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|n: &f32| n.is_finite()).unwrap_or(PLANTS).clamp(1.0, 8.0)
+}
+
+fn plants() -> f32 {
+    static PLANTS: OnceLock<f32> = OnceLock::new();
+    *PLANTS.get_or_init(|| plants_asked(std::env::var("LARP_PLANT_DETAIL").ok().as_deref()))
+}
+
+/// The factor for a plant of this radius where a tree has `tree`. One whose radius makes no sense counts as a tree.
+#[inline]
+fn by_size(tree: f32, radius: f32, plants: f32) -> f32 {
+    if radius > 0.0 && radius < TREE_FROM { tree.min(plants) } else { tree }
 }
 
 fn ours() -> Option<f32> {
@@ -140,6 +167,7 @@ unsafe fn factor(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> f32 {
                 return 1.0;
             }
         }
+        let k = if ours.is_some() { by_size(k, field(obj, RADIUS), plants()) } else { k };
         let d = field::<[f32; 4]>(mesh, 0x70);
         best_fit(&d, last as usize, k)
     }
@@ -343,6 +371,16 @@ unsafe fn install_at(base: usize) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bush_gets_less_than_a_tree() {
+        assert_eq!([8.0, 3.0, 2.9, 0.4].map(|radius| by_size(4.0, radius, PLANTS)), [4.0, 4.0, 1.5, 1.5]);
+        assert_eq!([0.0, -1.0, f32::NAN, f32::INFINITY].map(|radius| by_size(4.0, radius, PLANTS)), [4.0; 4], "no radius");
+        assert_eq!(by_size(1.5, 1.0, 8.0), 1.5, "never more than a tree");
+        assert_eq!([None, Some("x"), Some("0"), Some("2"), Some("99")].map(plants_asked), [PLANTS, PLANTS, 1.0, 2.0, 8.0]);
+        // At 1 there is nothing to look for, and at 1.5 the kinds that have room for it get it.
+        assert_eq!([1.0, 1.5].map(|k| best_fit(&[10.0, 20.0, 45.0, 0.0], 2, k)), [1.0, 1.5]);
+    }
 
     #[test]
     fn primary_tree_keys_only() {

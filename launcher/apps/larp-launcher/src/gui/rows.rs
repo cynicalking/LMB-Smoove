@@ -406,7 +406,7 @@ impl Row {
             "match_monitor" => "Match monitor".into(),
             "auto_vrr" => "Auto VRR".into(),
             "nis" => "NIS".into(),
-            "cas" => "CAS".into(),
+            "cas" => "RCAS".into(),
             "fp8" | "fp16" => raw.to_ascii_uppercase(),
             raw if self.key == "fg_multiplier" && raw.ends_with('x') => raw.replace('x', "×"),
             raw if self.key == "resolution" => raw.replace('x', "×"),

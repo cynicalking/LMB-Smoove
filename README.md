@@ -44,7 +44,7 @@ The PS5 Pro values come from a datamine that has not been officially confirmed.
 
 ## Requirements
 
-- Windows 10 or 11, 64-bit, and a processor with AVX2 (`larp.exe`). On AMD Zen 5 the launcher uses `larp-znver5.exe`.
+- Windows 10 or 11, 64-bit, and **an AMD Zen 5 processor** (Ryzen 9000, for example). The download is built for Zen 5 only. For any other processor, build it yourself (below).
 - A Direct3D 12 card with ray tracing. **Built and played on one PC only, with an RTX 5090.** Other cards should work as they do with LMB, but nobody has tried this build on them yet.
 - NVIDIA driver 621.01 or newer.
 
@@ -62,13 +62,15 @@ You need Rust (the version in `rust-toolchain.toml` installs itself), Visual Stu
 
 ```powershell
 $env:DXC_RENODX = "C:\path\to\dxc.exe"
-$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3"      # or znver5
+$env:RUSTFLAGS  = "-C target-cpu=znver5"         # any other processor with AVX2: x86-64-v3
 cargo build --profile release-znver5 --locked --target x86_64-pc-windows-msvc -p larp
 
 Remove-Item Env:RUSTFLAGS
 cd launcher
 cargo build --release --locked -p larp-launcher
 ```
+
+The program is `target\x86_64-pc-windows-msvc\release-znver5\larp.exe`. Put it into `bin` of the download: as `larp-znver5.exe` on Zen 5, as `larp.exe` on any other processor. The launcher takes the one that fits.
 
 The replaced shaders appear in `target\shader-replace` and belong in `bin\shader-replace`. `docs` is LMB's own documentation.
 

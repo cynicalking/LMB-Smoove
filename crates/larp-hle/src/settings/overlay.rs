@@ -1174,7 +1174,7 @@ pub(super) fn sharpen_mode(v: u16) -> Option<larp_gpu::sharpen::Mode> {
     use larp_gpu::sharpen::Mode;
     match v {
         value::SHARPEN_NIS => Some(Mode::Nis),
-        value::SHARPEN_CAS => Some(Mode::Cas),
+        value::SHARPEN_CAS => Some(Mode::Rcas),
         _ => None,
     }
 }
@@ -1182,7 +1182,7 @@ pub(super) fn sharpen_mode(v: u16) -> Option<larp_gpu::sharpen::Mode> {
 fn sharpen_index(mode: larp_gpu::sharpen::Mode) -> u16 {
     match mode {
         larp_gpu::sharpen::Mode::Nis => value::SHARPEN_NIS,
-        larp_gpu::sharpen::Mode::Cas => value::SHARPEN_CAS,
+        larp_gpu::sharpen::Mode::Rcas => value::SHARPEN_CAS,
     }
 }
 
@@ -1345,6 +1345,10 @@ fn timing(s: &State, id: SettingId) -> Takes {
     if id == SettingId::FrameGen
         && (super::frame_generation_needs_streamline_restart() || super::frame_generator_awaits_restart())
     {
+        return Takes::Start;
+    }
+    // (With raw reflections the layer takes no other upscaler while it runs, `ask_upscaler`.)
+    if matches!(id, SettingId::Upscaler | SettingId::RayReconstruction) && larp_gpu::rrraw::state::boot_mode() {
         return Takes::Start;
     }
     match link(id) {

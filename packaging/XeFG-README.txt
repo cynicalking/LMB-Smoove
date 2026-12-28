@@ -2,7 +2,7 @@ Intel XeFG in the place of DLSS frame generation, for LMB Smoove
 ===============================================================
 
 For RTX 40 and 50 cards. Unpack this archive over the LMB Smoove folder, so that
-dxgi.dll lands in bin beside larp.exe. Leave the frame generation backend in the
+dxgi.dll lands in bin beside larp-znver5.exe. Leave the frame generation backend in the
 launcher on Auto; the page "Upscaling & frames" then says "Intel XeFG".
 
 Back to DLSS: set FGNvngxReplacement=None in bin\OptiScaler.ini, or delete

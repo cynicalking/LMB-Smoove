@@ -1368,25 +1368,32 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
-    if native.stage == HwStage::Ps
-        && quad_branches_on()
-        && let Some(together) = quads_together(p, &st)
-    {
-        lower::take_quad_wide();
-        if let Ok(shader) = emit(c, native, p, &together, &io, &res) {
-            QUADS_TOGETHER.with(|n| n.set(n.get() + lower::take_quad_wide()));
-            return Ok(shader);
+    // Branches the console's quads go through whole, taken by each quad together here: those round a sample with
+    // implicit derivatives ([`quads_together`]) and those round a swap that reads the lanes left out
+    // ([`lower::fi_quad_branches`]). Each lane on its own where that does not translate.
+    if native.stage == HwStage::Ps && quad_branches_on() {
+        let samples = quads_together(p, &st);
+        let swaps = lower::fi_quad_branches(p, samples.as_ref().unwrap_or(&st));
+        for together in swaps.iter().chain(samples.iter()) {
+            lower::take_quad_wide();
+            if let Ok(shader) = emit(c, native, p, together, &io, &res) {
+                QUADS_TOGETHER.with(|n| n.set(n.get() + lower::take_quad_wide()));
+                return Ok(shader);
+            }
+            lower::take_quad_wide();
         }
-        lower::take_quad_wide();
     }
     emit(c, native, p, &st, &io, &res)
 }
 
+/// `LARP_QUAD_BRANCHES=0`: each lane takes the branches round its samples on its own. The card then takes the level of a
+/// texture from pixels that were not there: specks where one material fades into the next. More than half of the title's
+/// pixel programs have such a branch (776 of 1,424 looked at).
 fn quad_branches_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_QUAD_BRANCHES")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        !std::env::var("LARP_QUAD_BRANCHES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
 

@@ -153,7 +153,9 @@ pub fn tight() -> bool {
             tracing::info!(tight = is, ?pools, commit_mb = commit >> 20, "textures: asked for and held as the title does it while it is tight");
         }
     }
-    if LOOKS.fetch_add(1, Relaxed) % TELL_EVERY == 0 {
+    let tell = LOOKS.fetch_add(1, Relaxed) % TELL_EVERY == 0;
+    crate::object_room::look(tell);
+    if tell {
         let peak = PEAK.each_ref().map(|p| p.load(Relaxed));
         tracing::info!(?pools, ?peak, commit_mb = commit >> 20, tight = is, "textures: places in use of all, for requests, textures and levels");
     }

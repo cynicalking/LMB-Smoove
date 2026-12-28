@@ -1328,6 +1328,7 @@ fn present_armed(list: &HostList) {
             water_superseded = counts.water_superseded, glass_superseded = counts.glass_superseded,
             ring_miss = counts.ring_miss, predicated_captures = counts.predicated_captures,
             frame_before = counts.frame_before,
+            water_no_layout = ?counts.water_no_layout, glass_no_layout = ?counts.glass_no_layout,
             "LARP_RR_RAW_SURFACES"
         );
     }

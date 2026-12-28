@@ -952,7 +952,7 @@ fn beer() -> MutexGuard<'static, Beer> {
     BEER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(crate) fn boot_mode() -> bool {
+pub fn boot_mode() -> bool {
     BEER_BOOT.load(Relaxed)
 }
 

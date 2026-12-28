@@ -1,6 +1,18 @@
 # Changelog
 
-LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.0, 28 December 2026.
+LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.1, 28 December 2026.
+
+## New in 1.0.1
+
+- Houses that are one building with their string of lights cast shadows, and are in reflections and bounced light. The sun shone straight through some of them.
+- Trees and bushes in the water have gaps between their leaves again, and no longer come and go as you move.
+- Strip lights on boats and cars cast real shadows.
+- Sharpening is RCAS, the one RenoDX's mods have, in place of FidelityFX CAS. It is a little softer at the same number.
+- Textures are read at the right level where materials blend: fewer specks, less shimmer. **The first start builds all shaders anew**, which takes some minutes.
+- In F10 the rows Upscaler and Ray Reconstruction say that they need a restart while raw reflections are on.
+- The download is built for AMD Zen 5 only; `larp.exe` for other processors is no longer in it. The README says how to build one.
+
+Most of it has been played for one evening only, some of it not at all: see the column *State*.
 
 ## How to read this
 
@@ -49,6 +61,14 @@ LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and 
 | 1 | Fixed | Dark lamp globes and windows at night | Not judged |
 | 18 | Fixed | Lamps near the camera that blink at night. The game's list holds 384 lights; its own now come first | Not judged |
 | 20 | Fixed | Lights that shine through cars and walls: neon tubes, some coloured spots and some lamps have no shadow in the game's own data. They cast ray-traced shadows now | Not judged |
+| 87 | Fixed | A dark hook beside the shoes of people on a boat's deck at night. The strip lights of boats and cars cast real ray-traced shadows now | Not judged |
+| 88 | Fixed | Trees and bushes no longer drop out of reflections in dense woods; swaying plants cost the rays less there | Not judged |
+| 89 | Fixed | Distant things no longer load and unload every 0.4 seconds for some scripts | Not judged |
+| 90 | Fixed | Room for twice as many detailed objects before the game ends itself | Not judged |
+| 91 | Better | Small plants use less detail far away; trees and palms keep theirs | Not judged |
+| 92 | Fixed | Textures are read at the right level where materials blend: fewer specks and less shimmer | Not judged |
+| 94 | Fixed | Houses whose string of lights is part of the same building cast shadows and are in reflections and bounced light; the sun shone through them | Measured; by lamps and a flashlight looked at and right |
+| 95 | New | Sharpening is RCAS, the one RenoDX's mods have, in place of CAS | Measured |
 | 25 | Better | The same for lights on boats, cars and other moving things. Small floor lights no longer shine through furniture above them | Not judged |
 | 35 | Fixed | A station hall that was black under its own ceiling lamps | Not judged |
 | 36 | Fixed | Squares without a lamp's light where many lamps stand together, such as a petrol station at night. The game gave rays to the first 16 lamps of a tile only | Measured |
@@ -65,6 +85,8 @@ LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and 
 | 62 | Fixed | Ray Reconstruction dropping out for single frames | Not judged |
 | 29 | Fixed | Black patches in glass, lost data for glass and water, flicker behind fences and leaves in reflections | Not judged |
 | 54 | Fixed | 24 light and ray passes asked for more than Direct3D runs at once, and the rest got lost. They run in parts now | Not judged |
+| 85 | Fixed | Trees and bushes stood in the water as flat, solid plates. Their leaves have gaps there again | Not judged |
+| 86 | Fixed | Whole bushes and trees missing in reflections from some 60 m on, coming and going as one moves. All of them are in now | Not judged |
 | 55 | Fixed | Car paint far too bright for single frames | Not judged |
 | 65 | Fixed | Glass that is black when seen from under water | Not judged |
 | 3 | New | A limit for single, far too bright reflection pixels, with a slider in F10 (RR Firefly Clamp) | Not judged |
@@ -203,7 +225,8 @@ Since step 81 they are in the program: choose the preset **It's Over (High End P
 | 25 December 2026 | 25 to 47 | Vehicle lights, hair flashing, glass, stability, 3D sound |
 | 26 December 2026 | 48 to 50 | Shadows and reflections reach farther |
 | 27 December 2026 | 51 to 79 | Fence shadows, reflections, textures, trees, the strip club |
-| 28 December 2026 | 80 to 83 | Shadows for lights from 2.5 m reach, UI brightness, LMB Smoove with its launcher, film grain, updates of its own |
+| 28 December 2026 | 80 to 84 | Shadows for lights from 2.5 m reach, UI brightness, LMB Smoove with its launcher, film grain, updates of its own (1.0.0) |
+| 28 December 2026 | 85 to 95 | Trees and bushes in the water, strip lights on boats and cars, room for plants and objects, textures at the right level, houses with strings of lights, RCAS (1.0.1) |
 
 Step 10 is documentation only.
 

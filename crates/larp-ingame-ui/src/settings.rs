@@ -1329,7 +1329,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["NVIDIA NIS", "FidelityFX CAS"],
+        options: &["NVIDIA NIS", "RCAS (RenoDX)"],
         default: value::SHARPEN_CAS,
         blurb: ["Chooses the filter that sharpens the upscaled image.", "Changes apply straight away."],
     },
@@ -3535,7 +3535,7 @@ mod tests {
         assert_eq!(s.label(SettingId::PadFirstPerson), "Off");
         assert_eq!(s.label(SettingId::WindowMode), "Borderless");
         assert_eq!(s.label(SettingId::HdrTonemap), "PhotopicDRT");
-        assert_eq!(s.label(SettingId::SharpenMode), "FidelityFX CAS");
+        assert_eq!(s.label(SettingId::SharpenMode), "RCAS (RenoDX)");
         assert_eq!(s.label(SettingId::PerfOverlayStyle), "Modern");
         assert_eq!(s.label(SettingId::PerfCorner), "Top Right");
         assert_eq!(s.get(SettingId::ShaderToast), value::ON);

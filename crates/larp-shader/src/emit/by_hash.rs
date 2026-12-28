@@ -2493,6 +2493,21 @@ mod water_fallback_tests {
     }
 
     #[test]
+    fn every_ray_from_water_looks_for_holes_in_leaves() {
+        for (len, fnv, limits) in [(3968, 0xd28b_9c54_f7b3_33fa, [0x92c, 0x940]), (6592, 0xdc7f_bbab_bafa_d7e6, [0x1434, 0x1448])] {
+            let rules: Vec<_> = code_rules_keyed(len, fnv).collect();
+            assert_eq!(rules.iter().map(|r| r.from).collect::<Vec<_>>(), limits);
+            let mut code = vec![0xAAu8; len];
+            rules.iter().for_each(|rule| apply(&mut code, rule));
+            for (at, word) in code.chunks_exact(4).enumerate() {
+                let word = u32::from_le_bytes(word.try_into().unwrap());
+                // The numbers behind the two instructions, and nothing else.
+                assert_eq!(word, if limits.contains(&(4 * at)) { 1f32.to_bits() } else { 0xAAAA_AAAA }, "{at:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn water_code_patches_match_only_water_resolve_and_do_not_overlap() {
         const WATER_LEN: usize = 78528;
         const WATER_FNV: u64 = 0x50dd_1599_dd20_8467;

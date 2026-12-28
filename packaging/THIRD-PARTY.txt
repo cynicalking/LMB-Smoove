@@ -1,7 +1,7 @@
 Third-Party Software & Open-Source Notices
 ==========================================
 
-LMB Smoove (larp-launcher.exe, bin\larp.exe, bin\larp-znver5.exe, the shaders
+LMB Smoove (larp-launcher.exe, bin\larp-znver5.exe, the shaders
 in bin\shader-replace and the built-in shader translator) is a changed version of
 larp-more-better 0.8.1, distributed under the GNU General Public License v3.0 or
 later (GPL-3.0-or-later; see bin\legal\LICENSE.txt). The changes and their dates
@@ -90,7 +90,7 @@ bin\SDL3.dll
 
 Statically Linked & Adapted Open-Source Components
 --------------------------------------------------
-Built into bin\larp.exe and bin\larp-znver5.exe under their respective licenses:
+Built into bin\larp-znver5.exe under their respective licenses:
 
 - libdeflate 1.27 (Eric Biggers), MIT License — zlib decompression.
   https://github.com/ebiggers/libdeflate

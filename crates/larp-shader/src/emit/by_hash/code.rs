@@ -2273,6 +2273,17 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // s_and_b32 s9, s20, 15; then s_lshl4_add_u32 s46, s9, s8
     Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, from: 0x1330, to: 0x1334, every_host: true, words: &[0x8709_8F14] },
     Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, from: 0x1354, to: 0x1358, every_host: true, words: &[0x98AE_0809] },
+    // The two programs that make the rays from water (049459e0c78e0d50, and 11276d0c8bbe180a after the reflections found
+    // on the screen) say in bit 27 of each whether it may look for holes in the cards it meets: leaves, fences. They do so
+    // up to a roughness of 0.075, or of 0.01 by a switch of theirs, and past some metres the game's waves are rougher
+    // (`s_mov_b32 s2, 0.075`, `s_cselect_b32 s2, s2, 0.01`, then `v_cmp_ge_f32 s2, roughness`; s7 and s6 in the second).
+    // To every other ray a card is solid: bushes and mangroves stood in the water as heaps of flat plates, and a plate
+    // came or went with each wave that crossed the limit. Both limits are 1 now, so every ray from water looks. Through how
+    // many holes: `LEAF_HOLES` in `larp-hle/src/rtultra.rs`. What the limits do, for all mirrors: LarpSandwich Native.
+    Code { len: 3968, fnv: 0xd28b_9c54_f7b3_33fa, from: 0x92c, to: 0x930, every_host: true, words: &[0x3F80_0000] },
+    Code { len: 3968, fnv: 0xd28b_9c54_f7b3_33fa, from: 0x940, to: 0x944, every_host: true, words: &[0x3F80_0000] },
+    Code { len: 6592, fnv: 0xdc7f_bbab_bafa_d7e6, from: 0x1434, to: 0x1438, every_host: true, words: &[0x3F80_0000] },
+    Code { len: 6592, fnv: 0xdc7f_bbab_bafa_d7e6, from: 0x1448, to: 0x144c, every_host: true, words: &[0x3F80_0000] },
 
 ]
 }

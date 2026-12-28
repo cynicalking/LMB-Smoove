@@ -550,8 +550,12 @@ pub fn run(
     crate::light_shadows::install(&hash, image.base());
     crate::sound_sphere::install(&hash, image.base());
     crate::rt_reach::install(&hash, image.base());
+    crate::wire_houses::install(&hash, image.base());
     crate::texture_reach::install(&hash, image.base());
     crate::texture_places::install(&hash, image.base());
+    crate::object_room::install(&hash, image.base());
+    // SAFETY: the title's image is mapped there, and none of its code runs yet.
+    unsafe { crate::steady_areas::install(&hash, image.base()) };
     crate::texture_ask::install(&hash, image.base());
     crate::texture_hold::install(&hash, image.base());
     crate::water_glass::install(&hash, image.base());

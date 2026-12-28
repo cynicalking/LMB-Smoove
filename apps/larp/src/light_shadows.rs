@@ -31,6 +31,11 @@
 //! ([`CEILING_FLAG`]). Their rays end a tenth of the reach before them ([`Rule::above_ceiling`]).
 //! `LARP_LIGHT_SHADOWS_CEILING=off` leaves them dark.
 //!
+//! And one sort of weak light on vehicles casts after all: the tubes that light a boat's deck along its sides
+//! (1 m, 0.6). A light without a shadow is held back only by what `CS_ScreenSpaceBentCones` finds blocked in the
+//! picture right beside a point, so shoes on that deck had a dark hook a hand wide, apart from the shoe, in place
+//! of a shadow ([`STRIPS`]; `LARP_LIGHT_SHADOWS_STRIPS=off`).
+//!
 //! `LARP_LIGHT_SHADOWS=off` leaves the lights as the title has them; a number is the part of the reach, in
 //! percent, for all of them. `LARP_LIGHT_SHADOWS_RULE=strength` asks the same reach and strength of every
 //! light, whatever it sits on. `LARP_LIGHT_SHADOWS_REACH` is the least reach in metres.
@@ -91,6 +96,10 @@ const ON_VEHICLES: Least = Least { reach: 2.5, power: 50.0 };
 /// The one measure for both under `LARP_LIGHT_SHADOWS_RULE=strength`. (Recorded lights of 2.5 m and more have
 /// 15 and less, or 36 and more.)
 const ALIKE: Least = Least { reach: 2.5, power: 30.0 };
+/// A tube on a vehicle. (Read in the game: 1 m and 0.6 on a boat's deck.)
+const STRIPS: Least = Least { reach: 0.9, power: 0.5 };
+const TUBE: u32 = 4;
+const ON_A_VEHICLE: u32 = 0x8;
 /// How far before a light its rays end, in metres.
 const GAP: f32 = 0.1;
 /// From this reach on, a placed light's rays end a part of it before the light instead. (The 20 m spot is
@@ -112,6 +121,8 @@ struct Rule {
     part: Option<f32>,
     /// Whether the title's lamps above a ceiling shine through it.
     ceiling: bool,
+    /// Whether tubes on vehicles cast from [`STRIPS`] on.
+    strips: bool,
 }
 
 /// The image's base and the rule, set before the calls are changed.
@@ -139,13 +150,19 @@ impl Rule {
                 moving.reach = reach;
             }
         }
-        Some(Self { placed, moving, part, ceiling: true })
+        Some(Self { placed, moving, part, ceiling: true, strips: true })
     }
 
     /// The same with what `LARP_LIGHT_SHADOWS_CEILING` says.
     fn with_ceiling(self, value: Option<&str>) -> Self {
         let off = value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         Self { ceiling: !off, ..self }
+    }
+
+    /// The same with what `LARP_LIGHT_SHADOWS_STRIPS` says.
+    fn with_strips(self, value: Option<&str>) -> Self {
+        let off = value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        Self { strips: !off, ..self }
     }
 
     /// Whether a light the title marked itself, with `near` for its distance, is one that stands above the
@@ -162,12 +179,12 @@ impl Rule {
 
     /// Whether a light the title just made is one to mark: one with none of the marks that lights up enough.
     fn marks(&self, kind: u32, flags: u32, reach: f32, power: f32) -> bool {
-        let least = if flags & MOVING != 0 { self.moving } else { self.placed };
+        let enough = |least: Least| reach >= least.reach && power >= least.power;
+        let strip = self.strips && kind == TUBE && flags & ON_A_VEHICLE != 0;
         KINDS.contains(&kind)
             && flags & (MARKS | OTHERS) == 0
             && flags & FILL != FILL
-            && reach >= least.reach
-            && power >= least.power
+            && (enough(if flags & MOVING != 0 { self.moving } else { self.placed }) || strip && enough(STRIPS))
     }
 
     /// How far before a light it marked the rays end.
@@ -294,7 +311,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         asked("LARP_LIGHT_SHADOWS_RULE").as_deref(),
         asked("LARP_LIGHT_SHADOWS_REACH").as_deref(),
     )
-    .map(|rule| rule.with_ceiling(asked("LARP_LIGHT_SHADOWS_CEILING").as_deref()));
+    .map(|rule| rule.with_ceiling(asked("LARP_LIGHT_SHADOWS_CEILING").as_deref()))
+    .map(|rule| rule.with_strips(asked("LARP_LIGHT_SHADOWS_STRIPS").as_deref()));
     let Some(rule) = rule else {
         tracing::info!("lights: those without shadow marks stay without shadows (LARP_LIGHT_SHADOWS=off)");
         return;
@@ -330,8 +348,8 @@ pub fn install(blake3_hex: &str, base: usize) {
 mod tests {
     use super::*;
 
-    const DEFAULT: Rule = Rule { placed: PLACED, moving: ON_VEHICLES, part: None, ceiling: true };
-    const STRENGTH: Rule = Rule { placed: ALIKE, moving: ALIKE, part: None, ceiling: true };
+    const DEFAULT: Rule = Rule { placed: PLACED, moving: ON_VEHICLES, part: None, ceiling: true, strips: true };
+    const STRENGTH: Rule = Rule { placed: ALIKE, moving: ALIKE, part: None, ceiling: true, strips: true };
 
     #[test]
     fn lights_that_never_had_a_mark_and_light_up_enough() {
@@ -364,6 +382,24 @@ mod tests {
             assert_eq!(DEFAULT.marks(kind, flags, reach, power), default, "{what}");
             assert_eq!(STRENGTH.marks(kind, flags, reach, power), strength, "{what}, one measure");
         }
+    }
+
+    #[test]
+    fn the_strips_along_a_boats_deck_cast_and_other_weak_lights_do_not() {
+        for (kind, flags, reach, power, is, what) in [
+            (4, 0x0404_1028, 1.0, 0.6, true, "the green strip"),
+            (4, 0x0404_1028, 1.0, 0.1, false, "one that is as good as off"),
+            (4, 0x0404_1028, 0.3, 5.0, false, "a glow"),
+            (4, 0x0004_1022, 1.5, 5.0, false, "a neon tube on a wall"),
+            (2, 0x0404_0008, 1.2, 0.6, false, "a small spot on the boat"),
+            (2, 0x0424_1028, 7.4, 3.5, false, "its position light"),
+            (4, 0x0404_11E8, 1.0, 0.6, false, "a strip that has the marks"),
+        ] {
+            assert_eq!(DEFAULT.marks(kind, flags, reach, power), is, "{what}");
+            assert!(!DEFAULT.with_strips(Some(" Off ")).marks(kind, flags, reach, power), "{what}, off");
+        }
+        assert_eq!([None, Some("on"), Some("1")].map(|v| DEFAULT.with_strips(v)), [DEFAULT; 3]);
+        assert_eq!(DEFAULT.gap(0x0404_1028, 1.0), 0.1);
     }
 
     #[test]
@@ -424,7 +460,7 @@ mod tests {
         assert_eq!(Rule::asked(None, None, Some(" 3 ")), Some(Rule { placed: three(PLACED), ..DEFAULT }));
         assert_eq!(
             Rule::asked(None, Some("strength"), Some("3")),
-            Some(Rule { placed: three(ALIKE), moving: three(ALIKE), part: None, ceiling: true })
+            Some(Rule { placed: three(ALIKE), moving: three(ALIKE), part: None, ceiling: true, strips: true })
         );
         for other in ["", "0", "nan", "far"] {
             assert_eq!(Rule::asked(None, None, Some(other)), Some(DEFAULT), "{other:?}");

@@ -138,7 +138,7 @@ pub const GUIDE: &[Guide] = &[
     g(Upscaling, "Latency", "reflex_wait", "Holds the game back to cut the delay", "On: NVIDIA lets the game wait before each frame, which shortens the delay but leaves the card idle for part of the time. Off: more frames, a little more delay.", [2, 0, 0])
         .measured("Off gains 3 to 4 ms a frame (RTX 5090, 4K, DLSS Quality)"),
     g(Upscaling, "Sharpness", "sharpening", "Sharpens the finished picture", "0 is off. 0.2 to 0.4 is plenty; higher makes skin look rough and edges shimmer. Can be changed in F10 while playing.", [0, 0, 0]),
-    g(Upscaling, "Sharpness", "sharpen_mode", "The filter used for it", "CAS sharpens soft places more than hard ones and is the calmer choice. NIS is NVIDIA's and stronger.", [0, 0, 0]),
+    g(Upscaling, "Sharpness", "sharpen_mode", "The filter used for it", "RCAS is the one RenoDX's mods have: it goes by the light around a pixel, and is gentle with noise and hard edges. NIS is NVIDIA's and stronger.", [0, 0, 0]),
     g(Upscaling, "Sharpness", "scaling_mode", "The game's own render size", "Used only with the upscaler off.", [3, 0, 1])
         .partly("Does nothing while DLSS, FSR or XeSS is on"),
     g(Upscaling, "Sharpness", "taa", "The game's own edge smoothing", "Leave it at Default. With an upscaler the game already takes another way.", [0, 0, 0])

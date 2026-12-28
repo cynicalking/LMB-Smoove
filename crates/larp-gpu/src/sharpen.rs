@@ -2,7 +2,8 @@
 //! answers the title's (the layer's settings, [`ask`]): FSR sharpens with
 //! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
 //! has no sharpening of its own, so an NVIDIA Image Scaling pass of ours in
-//! its sharpen-only mode runs on DLSS's output, in the title's list where
+//! its sharpen-only mode, or RCAS as RenoDX's mods have it (`rcas/RCAS_Main.hlsl`,
+//! the one used by itself), runs on DLSS's output, in the title's list where
 //! the dispatch stands. With the title's own upscaler nothing is sharpened.
 //!
 //! The title sharpens neither: its FidelityFX dispatch asks for none (the
@@ -78,15 +79,16 @@ pub fn strength() -> f32 {
 pub enum Mode {
     /// NVIDIA Image Scaling sharpen-only pass, selectable via `LARP_SHARPEN_MODE=nis`.
     Nis = 0,
-    /// AMD FidelityFX Contrast Adaptive Sharpening (CAS; default).
-    Cas = 1,
+    /// Lilium's RCAS as RenoDX's mods have it (default). It stands in the place of LMB's RCAS (RenoDX) and keeps
+    /// that one's word in the settings, `cas`, which files and launchers know.
+    Rcas = 1,
 }
 
 impl Mode {
     fn label(self) -> &'static str {
         match self {
             Mode::Nis => "NVIDIA Image Scaling",
-            Mode::Cas => "FidelityFX CAS",
+            Mode::Rcas => "RCAS (RenoDX)",
         }
     }
 }
@@ -98,7 +100,7 @@ static DEFAULT_MODE: OnceLock<Mode> = OnceLock::new();
 
 fn parse_mode_name(value: &str) -> Option<Mode> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "cas" | "fidelityfx" | "ffx" | "default" | "auto" => Some(Mode::Cas),
+        "rcas" | "cas" | "fidelityfx" | "ffx" | "default" | "auto" => Some(Mode::Rcas),
         "nis" | "nvidia" => Some(Mode::Nis),
         _ => None,
     }
@@ -118,9 +120,9 @@ pub fn resolve_mode(sharpen_mode: Option<&str>, cas_sharpen: Option<&str>) -> Mo
         return mode;
     }
     if let Some(cas) = cas_sharpen.and_then(parse_cas_flag) {
-        return if cas { Mode::Cas } else { Mode::Nis };
+        return if cas { Mode::Rcas } else { Mode::Nis };
     }
-    Mode::Cas
+    Mode::Rcas
 }
 
 fn default_mode() -> Mode {
@@ -129,20 +131,20 @@ fn default_mode() -> Mode {
             std::env::var("LARP_SHARPEN_MODE").ok().as_deref(),
             std::env::var("LARP_CAS_SHARPEN").ok().as_deref(),
         );
-        if mode == Mode::Cas {
-            tracing::info!("sharpening: FidelityFX CAS enabled for DLSS post-upscale pass");
+        if mode == Mode::Rcas {
+            tracing::info!("sharpening: RCAS as in RenoDX's mods, on the upscaled picture");
         }
         mode
     })
 }
 
-/// Current post-DLSS sharpening mode (`Mode::Cas` by default unless `LARP_SHARPEN_MODE=nis`
+/// Current post-DLSS sharpening mode (`Mode::Rcas` by default unless `LARP_SHARPEN_MODE=nis`
 /// or `LARP_CAS_SHARPEN=0` is set, or switched via [`set_mode`]).
 pub fn mode() -> Mode {
     let raw = MODE_STATE.load(Relaxed);
     match raw {
         0 => Mode::Nis,
-        1 => Mode::Cas,
+        1 => Mode::Rcas,
         _ => {
             let def = default_mode();
             let _ = MODE_STATE.compare_exchange(MODE_UNSET, def as u8, Relaxed, Relaxed);
@@ -157,7 +159,7 @@ pub fn set_mode(mode: Mode) {
     MODE_STATE.store(mode as u8, Relaxed);
 }
 
-/// Sets the post-DLSS sharpening backend by name (`"cas"`, `"nis"`), or resets to startup default on `None`.
+/// Sets the post-DLSS sharpening backend by name (`"rcas"`, `"nis"`), or resets to startup default on `None`.
 pub fn ask_mode(name: Option<&str>) {
     let def = default_mode();
     let next = match name {
@@ -169,15 +171,15 @@ pub fn ask_mode(name: Option<&str>) {
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
-const CAS_MAIN: &str = include_str!("cas/CAS_Main.hlsl");
+const RCAS_MAIN: &str = include_str!("rcas/RCAS_Main.hlsl");
 
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
 /// 32 by 32 pixels to a group of 128 threads.
 const BLOCK: u32 = 32;
 const THREADS: u32 = 128;
 
-/// FidelityFX CAS compute thread-group size (`[numthreads(8, 8, 1)]`).
-const CAS_BLOCK: u32 = 8;
+/// RCAS's compute thread-group size (`[numthreads(8, 8, 1)]`).
+const RCAS_BLOCK: u32 = 8;
 
 /// Views in our heap, used as a ring: a pass writes two (our texture's
 /// shader view, the output's unordered access view), which last until its
@@ -330,21 +332,21 @@ fn source(hdr: bool) -> String {
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
-/// `CasConfig` root constants for `cas/CAS_Main.hlsl` (`register(b0)`).
+/// `RcasConfig` root constants for `rcas/RCAS_Main.hlsl` (`register(b0)`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CasConfig {
+struct RcasConfig {
     width: u32,
     height: u32,
     sharpness: f32,
     hdr_mode: u32,
 }
 
-const CAS_CONSTANTS: u32 = (size_of::<CasConfig>() / 4) as u32;
-const _: () = assert!(CAS_CONSTANTS == 4);
+const RCAS_CONSTANTS: u32 = (size_of::<RcasConfig>() / 4) as u32;
+const _: () = assert!(RCAS_CONSTANTS == 4);
 
-fn cas_config(sharpness: f32, width: u32, height: u32, hdr: bool) -> CasConfig {
-    CasConfig {
+fn rcas_config(sharpness: f32, width: u32, height: u32, hdr: bool) -> RcasConfig {
+    RcasConfig {
         width,
         height,
         sharpness: if sharpness.is_finite() { sharpness.clamp(0.0, 1.0) } else { 0.0 },
@@ -352,8 +354,8 @@ fn cas_config(sharpness: f32, width: u32, height: u32, hdr: bool) -> CasConfig {
     }
 }
 
-fn cas_source(hdr: bool) -> String {
-    format!("#define CAS_HDR_MODE {}\n{CAS_MAIN}", u8::from(hdr))
+fn rcas_source(hdr: bool) -> String {
+    format!("#define RCAS_HDR_MODE {}\n{RCAS_MAIN}", u8::from(hdr))
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -456,7 +458,7 @@ fn root_signature_blob(mode: Mode) -> windows::core::Result<windows::Win32::Grap
     let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
     let constants = match mode {
         Mode::Nis => CONSTANTS,
-        Mode::Cas => CAS_CONSTANTS,
+        Mode::Rcas => RCAS_CONSTANTS,
     };
     let params = [
         crate::host::root_param_constants(0, constants),
@@ -486,7 +488,7 @@ fn root_signature_blob(mode: Mode) -> windows::core::Result<windows::Win32::Grap
     };
     let samplers: &[D3D12_STATIC_SAMPLER_DESC] = match mode {
         Mode::Nis => std::slice::from_ref(&sampler),
-        Mode::Cas => &[],
+        Mode::Rcas => &[],
     };
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
@@ -520,7 +522,7 @@ fn make(
     use windows::core::s;
     let text = match mode {
         Mode::Nis => source(hdr),
-        Mode::Cas => cas_source(hdr),
+        Mode::Rcas => rcas_source(hdr),
     };
     let code = crate::host::compile(&text, s!("main"), s!("cs_5_1"))?;
     // SAFETY: the description points at the live code and root
@@ -740,7 +742,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Ou
     let copy = input.texture;
     let (width, height) = (desc.Width as u32, desc.Height);
     let nis_constants = config(strength, width, height, hdr);
-    let cas_constants = cas_config(strength, width, height, hdr);
+    let rcas_constants = rcas_config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -764,12 +766,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Ou
     };
     match mode {
         Mode::Nis => crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture"),
-        Mode::Cas => crate::cardzones::own(list, "layer: FidelityFX CAS sharpening of DLSS's picture"),
+        Mode::Rcas => crate::cardzones::own(list, "layer: RCAS sharpening of DLSS's picture"),
     }
     #[cfg(feature = "diagnostics")]
     list.note_op(|| match mode {
         Mode::Nis => format!("NIS sharpening (ours): direct NGX output {direct}"),
-        Mode::Cas => format!("FidelityFX CAS sharpening (ours): direct NGX output {direct}"),
+        Mode::Rcas => format!("RCAS sharpening (ours): direct NGX output {direct}"),
     });
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
@@ -798,10 +800,10 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Ou
                 l.SetComputeRootDescriptorTable(1, table);
                 l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
             }
-            Mode::Cas => {
-                l.SetComputeRoot32BitConstants(0, CAS_CONSTANTS, (&raw const cas_constants).cast(), 0);
+            Mode::Rcas => {
+                l.SetComputeRoot32BitConstants(0, RCAS_CONSTANTS, (&raw const rcas_constants).cast(), 0);
                 l.SetComputeRootDescriptorTable(1, table);
-                l.Dispatch(width.div_ceil(CAS_BLOCK), height.div_ceil(CAS_BLOCK), 1);
+                l.Dispatch(width.div_ceil(RCAS_BLOCK), height.div_ceil(RCAS_BLOCK), 1);
             }
         }
     });
@@ -819,7 +821,7 @@ pub fn status() -> String {
     if let Some(why) = FAILURES.blocking(active_mode) {
         return match active_mode {
             Mode::Nis => larp_core::i18n::format("status.sharpen_nis_failed", &[&why]),
-            Mode::Cas => format!("FidelityFX CAS failed ({why})"),
+            Mode::Rcas => format!("RCAS (RenoDX) failed ({why})"),
         };
     }
     match crate::dlss::upscaler() {
@@ -831,12 +833,12 @@ pub fn status() -> String {
             };
             match active_mode {
                 Mode::Nis => larp_core::i18n::format("status.sharpen_nis_mode", &[&range]),
-                Mode::Cas => format!("FidelityFX CAS ({range})"),
+                Mode::Rcas => format!("RCAS (RenoDX) ({range})"),
             }
         }
         crate::dlss::DLSS => match active_mode {
             Mode::Nis => larp_core::i18n::text("status.sharpen_nis").to_owned(),
-            Mode::Cas => "FidelityFX CAS (DLSS)".to_owned(),
+            Mode::Rcas => "RCAS (RenoDX) (DLSS)".to_owned(),
         },
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
@@ -1052,12 +1054,12 @@ mod tests {
         assert_eq!(nonfinite_scaler[2], 0.0);
     }
     #[test]
-    fn cas_shaders_compile_for_sdr_and_hdr() {
+    fn rcas_shaders_compile_for_sdr_and_hdr() {
         for hdr in [false, true] {
-            let src = super::cas_source(hdr);
+            let src = super::rcas_source(hdr);
             let bytecode = crate::host::compile(&src, s!("main"), s!("cs_5_1"))
-                .unwrap_or_else(|e| panic!("CAS cs_5_1 compile failed (hdr={hdr}): {e}"));
-            assert!(!bytecode.is_empty(), "empty CAS bytecode (hdr={hdr})");
+                .unwrap_or_else(|e| panic!("RCAS cs_5_1 compile failed (hdr={hdr}): {e}"));
+            assert!(!bytecode.is_empty(), "empty RCAS bytecode (hdr={hdr})");
         }
     }
 
@@ -1067,25 +1069,25 @@ mod tests {
         let nis_failed = Failures::new();
         assert!(nis_failed.give_up(Scope::Backend(Mode::Nis), "nis pipeline".to_owned()));
         assert_eq!(nis_failed.blocking(Mode::Nis), Some("nis pipeline"));
-        assert_eq!(nis_failed.blocking(Mode::Cas), None);
+        assert_eq!(nis_failed.blocking(Mode::Rcas), None);
 
         let cas_failed = Failures::new();
-        assert!(cas_failed.give_up(Scope::Backend(Mode::Cas), "cas root signature".to_owned()));
-        assert_eq!(cas_failed.blocking(Mode::Cas), Some("cas root signature"));
+        assert!(cas_failed.give_up(Scope::Backend(Mode::Rcas), "cas root signature".to_owned()));
+        assert_eq!(cas_failed.blocking(Mode::Rcas), Some("cas root signature"));
         assert_eq!(cas_failed.blocking(Mode::Nis), None);
-        assert!(!cas_failed.give_up(Scope::Backend(Mode::Cas), "again".to_owned()));
-        assert_eq!(cas_failed.blocking(Mode::Cas), Some("cas root signature"));
+        assert!(!cas_failed.give_up(Scope::Backend(Mode::Rcas), "again".to_owned()));
+        assert_eq!(cas_failed.blocking(Mode::Rcas), Some("cas root signature"));
     }
 
     #[test]
     fn a_shared_failure_stops_both_backends_and_is_named_first() {
         use super::{Failures, Mode, Scope};
         let failures = Failures::new();
-        assert_eq!((failures.blocking(Mode::Nis), failures.blocking(Mode::Cas)), (None, None));
-        assert!(failures.give_up(Scope::Backend(Mode::Cas), "cas pipeline".to_owned()));
+        assert_eq!((failures.blocking(Mode::Nis), failures.blocking(Mode::Rcas)), (None, None));
+        assert!(failures.give_up(Scope::Backend(Mode::Rcas), "cas pipeline".to_owned()));
         assert!(failures.give_up(Scope::Shared, "heap".to_owned()));
         assert_eq!(failures.blocking(Mode::Nis), Some("heap"));
-        assert_eq!(failures.blocking(Mode::Cas), Some("heap"));
+        assert_eq!(failures.blocking(Mode::Rcas), Some("heap"));
     }
 
     #[test]
@@ -1095,9 +1097,9 @@ mod tests {
             let blob = root_signature_blob(mode).unwrap_or_else(|e| panic!("{mode:?} root signature: {e}"));
             unsafe { blob.GetBufferSize() }
         };
-        let (nis, cas) = (size(Mode::Nis), size(Mode::Cas));
+        let (nis, cas) = (size(Mode::Nis), size(Mode::Rcas));
         assert!(cas > 0);
-        assert!(nis > cas, "NIS carries a static sampler CAS does not ({nis} vs {cas})");
+        assert!(nis > cas, "NIS carries a static sampler RCAS does not ({nis} vs {cas})");
     }
 
     #[test]
@@ -1150,72 +1152,221 @@ mod tests {
     fn copy_and_diagnostic_labels_name_the_active_backend() {
         use super::Mode;
         assert_eq!(Mode::Nis.label(), "NVIDIA Image Scaling");
-        assert_eq!(Mode::Cas.label(), "FidelityFX CAS");
+        assert_eq!(Mode::Rcas.label(), "RCAS (RenoDX)");
     }
 
     #[test]
-    fn cas_mode_env_parsing_defaults_to_cas_and_honors_nis_override() {
+    fn mode_env_parsing_defaults_to_rcas_and_honors_nis_override() {
         use super::{Mode, resolve_mode};
-        assert_eq!(resolve_mode(None, None), Mode::Cas);
-        assert_eq!(resolve_mode(Some(""), None), Mode::Cas);
-        assert_eq!(resolve_mode(Some("default"), None), Mode::Cas);
+        assert_eq!(resolve_mode(None, None), Mode::Rcas);
+        assert_eq!(resolve_mode(Some(""), None), Mode::Rcas);
+        assert_eq!(resolve_mode(Some("default"), None), Mode::Rcas);
         assert_eq!(resolve_mode(Some(""), Some("0")), Mode::Nis);
         assert_eq!(resolve_mode(Some("nis"), None), Mode::Nis);
         assert_eq!(resolve_mode(Some("nis"), Some("1")), Mode::Nis);
-        assert_eq!(resolve_mode(Some("CAS"), None), Mode::Cas);
-        assert_eq!(resolve_mode(Some("fidelityfx"), None), Mode::Cas);
-        assert_eq!(resolve_mode(Some("ffx"), Some("0")), Mode::Cas);
-        assert_eq!(resolve_mode(None, Some("1")), Mode::Cas);
-        assert_eq!(resolve_mode(None, Some("true")), Mode::Cas);
-        assert_eq!(resolve_mode(None, Some("ON")), Mode::Cas);
+        assert_eq!(resolve_mode(Some("RCAS"), None), Mode::Rcas);
+        assert_eq!(resolve_mode(Some("CAS"), None), Mode::Rcas);
+        assert_eq!(resolve_mode(Some("fidelityfx"), None), Mode::Rcas);
+        assert_eq!(resolve_mode(Some("ffx"), Some("0")), Mode::Rcas);
+        assert_eq!(resolve_mode(None, Some("1")), Mode::Rcas);
+        assert_eq!(resolve_mode(None, Some("true")), Mode::Rcas);
+        assert_eq!(resolve_mode(None, Some("ON")), Mode::Rcas);
         assert_eq!(resolve_mode(None, Some("off")), Mode::Nis);
     }
 
     #[test]
-    fn cas_runtime_mode_switch_and_config_packing() {
-        use super::{Mode, ask_mode, cas_config, mode, set_mode};
+    fn rcas_runtime_mode_switch_and_config_packing() {
+        use super::{Mode, ask_mode, rcas_config, mode, set_mode};
         let prev = mode();
-        set_mode(Mode::Cas);
-        assert_eq!(mode(), Mode::Cas);
+        set_mode(Mode::Rcas);
+        assert_eq!(mode(), Mode::Rcas);
         set_mode(Mode::Nis);
         assert_eq!(mode(), Mode::Nis);
         ask_mode(Some("cas"));
-        assert_eq!(mode(), Mode::Cas);
+        assert_eq!(mode(), Mode::Rcas);
         ask_mode(None);
         assert_eq!(mode(), super::default_mode());
         set_mode(prev);
 
-        let cfg = cas_config(0.65, 3840, 2160, true);
+        let cfg = rcas_config(0.65, 3840, 2160, true);
         assert_eq!((cfg.width, cfg.height, cfg.hdr_mode), (3840, 2160, 1));
         assert!((cfg.sharpness - 0.65).abs() < 1e-6);
-        assert_eq!(cas_config(f32::NAN, 1920, 1080, false).sharpness, 0.0);
-        assert_eq!(cas_config(2.5, 1920, 1080, false).sharpness, 1.0);
+        assert_eq!(rcas_config(f32::NAN, 1920, 1080, false).sharpness, 0.0);
+        assert_eq!(rcas_config(2.5, 1920, 1080, false).sharpness, 1.0);
+    }
+
+    /// Runs the pass on the card over a picture of 16 x 16, and gives back what it made of it.
+    fn sharpened(picture: &dyn Fn(usize, usize) -> [f32; 4], hdr: bool, strength: f32) -> Vec<[f32; 4]> {
+        use super::{Mode, RCAS_BLOCK, RCAS_CONSTANTS, make, rcas_config, root_signature};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        const N: usize = 16;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a device, objects and a list of the test's own; the card is waited for before they go.
+        unsafe {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let root = root_signature(&device, Mode::Rcas).unwrap();
+            let pipeline = make(&device, &root, Mode::Rcas, hdr).unwrap();
+            let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+            let memory: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &memory, None).unwrap();
+            let views: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let made = |heap, desc: D3D12_RESOURCE_DESC, state| {
+                let mut r: Option<ID3D12Resource> = None;
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let texture = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: N as u64,
+                Height: N as u32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                SampleDesc: one,
+                ..Default::default()
+            };
+            let bytes = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: (256 * N) as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: one,
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let from = made(D3D12_HEAP_TYPE_DEFAULT, texture, D3D12_RESOURCE_STATE_COPY_DEST);
+            let stored = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..texture };
+            let to = made(D3D12_HEAP_TYPE_DEFAULT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let up = made(D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let back = made(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut data = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut data)).unwrap();
+            for y in 0..N {
+                for x in 0..N {
+                    data.cast::<u8>().add(256 * y + 16 * x).cast::<[f32; 4]>().write(picture(x, y));
+                }
+            }
+            up.Unmap(0, None);
+            let whole = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let rows = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: texture.Format,
+                            Width: N as u32,
+                            Height: N as u32,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&whole(&from), 0, 0, 0, &rows(&up), None);
+            let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            list.ResourceBarrier(&[crate::host::transition(&from, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            let first = views.GetCPUDescriptorHandleForHeapStart();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            device.CreateShaderResourceView(&from, None, first);
+            let second = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + step };
+            device.CreateUnorderedAccessView(&to, None::<&ID3D12Resource>, None, second);
+            let constants = rcas_config(strength, N as u32, N as u32, hdr);
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.SetComputeRoot32BitConstants(0, RCAS_CONSTANTS, (&raw const constants).cast(), 0);
+            list.SetComputeRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
+            list.Dispatch((N as u32).div_ceil(RCAS_BLOCK), (N as u32).div_ceil(RCAS_BLOCK), 1);
+            let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            list.ResourceBarrier(&[crate::host::transition(&to, write, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyTextureRegion(&rows(&back), 0, 0, 0, &whole(&to), None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let read = |i: usize| data.cast::<u8>().add(256 * (i / N) + 16 * (i % N)).cast::<[f32; 4]>().read();
+            let made = (0..N * N).map(read).collect();
+            back.Unmap(0, None);
+            made
+        }
+    }
+
+    /// Lilium's RCAS on the CPU, for a grey pixel `e` between `ring` in linear light.
+    fn rcas(e: f32, ring: [f32; 4], point: f32, strength: f32) -> f32 {
+        let (n, ring) = (e / point, ring.map(|v| v / point));
+        let (low, high) = ring.iter().fold((f32::MAX, 0.0f32), |(l, h), &v| (l.min(v), h.max(v)));
+        let limited = high.min(0.99);
+        let lobe = (-low / (4.0 * limited)).max((1.0 - limited) / (4.0 * low - 4.0)).min(0.0).max(-0.1875) * strength;
+        let sum: f32 = ring.iter().sum();
+        let noise = ((0.25 * sum - n).abs() / (high.max(n) - low.min(n))).min(1.0);
+        let lobe = lobe * (1.0 - 0.5 * noise);
+        e * (((sum * lobe + n) / (4.0 * lobe + 1.0)) / n).clamp(0.0, 4.0)
     }
 
     #[test]
-    fn cas_hdr_compress_expand_is_monotonic_finite_and_invertible() {
-        const CAS_HDR_U_MAX: f32 = 0.9961081;
-        let compress = |c: f32| -> f32 {
-            let s = c.max(0.0).sqrt();
-            s / (1.0 + s)
-        };
-        let expand = |u: f32| -> f32 {
-            let cl = u.clamp(0.0, CAS_HDR_U_MAX);
-            let s = cl / (1.0 - cl).max(1e-4);
-            (s * s).min(FP16_MAX)
-        };
-        let mut last_u = -1.0_f32;
-        for &c in &[0.0_f32, 0.01, 0.18, 1.0, 10.0, 100.0, 1000.0, 10000.0, FP16_MAX] {
-            let u = compress(c);
-            assert!(u.is_finite() && (0.0..=1.0).contains(&u), "c={c} u={u}");
-            assert!(u > last_u, "non-monotonic at c={c}: {u} <= {last_u}");
-            last_u = u;
-            let back = expand(u);
-            assert!(back.is_finite() && (0.0..=FP16_MAX).contains(&back));
-            let rel_err = if c > 1.0 { (back - c).abs() / c } else { (back - c).abs() };
-            assert!(rel_err < 1e-3, "round-trip mismatch c={c} -> u={u} -> back={back}");
+    fn rcas_sharpens_an_edge_as_liliums_does_and_leaves_flat_places_alone() {
+        for (hdr, point, scale) in [(false, 1.0, 1.0f32), (true, 125.0, 1.0), (true, 125.0, 0.002), (true, 125.0, 30.0)] {
+            let grey = |v: f32| [v, v, v, 0.25];
+            let (dark, bright) = (0.2 * scale, 0.6 * scale);
+            let made = sharpened(&|x, _| grey(if x < 8 { dark } else { bright }), hdr, 0.8);
+            for (i, pixel) in made.iter().enumerate() {
+                let want = match i % 16 {
+                    7 => rcas(dark, [dark, dark, bright, dark], point, 0.8),
+                    8 => rcas(bright, [bright, dark, bright, bright], point, 0.8),
+                    x => if x < 7 { dark } else { bright },
+                };
+                assert!((pixel[1] / want - 1.0).abs() < 1e-4, "hdr {hdr} x{scale}: pixel {i} is {pixel:?}, not {want}");
+                assert_eq!(pixel[3], 0.25);
+            }
+            assert!(made[7][1] < dark * 0.95 && made[8][1] > bright * 1.02, "the edge is no sharper: {:?} {:?}", made[7], made[8]);
         }
-        assert_eq!(expand(1.5), FP16_MAX);
-        assert_eq!(expand(-0.5), 0.0);
+    }
+
+    #[test]
+    fn rcas_gives_out_nothing_that_is_not_a_number() {
+        for hdr in [false, true] {
+            let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5, 1e9, 1e-30, 0.7];
+            let made = sharpened(&|x, y| [odd[(x + 3 * y) % 8], odd[(x * y) % 8], odd[(x + y) % 8], 1.0], hdr, 1.0);
+            for (i, pixel) in made.iter().enumerate() {
+                assert!(pixel.iter().all(|v| v.is_finite() && v.abs() <= 65504.0), "hdr {hdr}: pixel {i} is {pixel:?}");
+            }
+            assert!(sharpened(&|_, _| [0.0, 0.0, 0.0, 1.0], hdr, 1.0).iter().all(|p| *p == [0.0, 0.0, 0.0, 1.0]));
+        }
+    }
+
+    #[test]
+    fn rcas_keeps_the_hue_and_sharpens_a_lone_pixel_half_as_much() {
+        let made = sharpened(&|x, _| if x < 8 { [0.3, 0.1, 0.05, 1.0] } else { [0.9, 0.3, 0.15, 1.0] }, true, 1.0);
+        for pixel in &made {
+            assert!((pixel[0] / pixel[1] - 3.0).abs() < 1e-3 && (pixel[1] / pixel[2] - 2.0).abs() < 1e-3, "{pixel:?}");
+        }
+        let lone = sharpened(&|x, y| if (x, y) == (5, 5) { [1.0; 4] } else { [0.5, 0.5, 0.5, 1.0] }, true, 1.0)[5 * 16 + 5][1];
+        assert!((lone - rcas(1.0, [0.5; 4], 125.0, 1.0)).abs() < 1e-3, "{lone}");
     }
 }

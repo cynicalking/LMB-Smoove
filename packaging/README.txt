@@ -15,7 +15,8 @@ From another LMB: Tools -> Import Saves & Settings, or copy your data\ folder.
   Ctrl+F12  Problem report as a zip in logs\ (never sent by itself)
   F2        Free or catch the mouse
 
-Needs Windows 10/11 x64, a processor with AVX2, a Direct3D 12 card with ray
+Needs Windows 10/11 x64, an AMD Zen 5 processor (this download is built for Zen 5
+only; for others build bin\larp.exe from the source), a Direct3D 12 card with ray
 tracing, and on NVIDIA driver 621.01 or newer. The launcher may offer to raise
 NVIDIA's shader cache to 2048 MiB; accept it, a smaller one can stall the game.
 
