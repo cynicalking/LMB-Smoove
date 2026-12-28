@@ -6,6 +6,13 @@ pub(crate) mod indirect;
 pub(crate) mod layers;
 pub mod state;
 
+/// Which of the title's two filters of opaque reflections stay on under raw reflections: over neighbours, over earlier
+/// frames (`LARP_RR_RAW_KEEP_FILTER`).
+pub fn keeps_title_filters() -> [bool; 2] {
+    crate::perf_flags::rr_raw_keep_filter().map_or([false; 2], |keep| [keep.neighbours, true])
+}
+
+pub use energy::{firefly_clamp, set_firefly_clamp};
 pub use state::{ArmReport, TitleMode, arm, armed, frame_token, issue_token, requested, wanted};
 
 use crate::descriptor::View;
@@ -98,8 +105,13 @@ struct Seen {
 }
 
 impl Seen {
+    /// The ray words the prepass of `frame` left, once. A present can come between the recording of the prepass and that
+    /// of what reads its words, so those of the frame just before are taken too while nothing has used them.
     fn take_boot_prepass_rays(&mut self, frame: BootFrame) -> Option<(BootFrame, Arc<HostTexture>, [u32; 2])> {
-        if self.boot_prepass_rays.as_ref().is_some_and(|(pending, _, _)| *pending == frame) {
+        let of = |pending: &BootFrame| {
+            *pending == frame || (pending.generation == frame.generation && pending.sequence.checked_add(1) == Some(frame.sequence))
+        };
+        if self.boot_prepass_rays.as_ref().is_some_and(|(pending, _, _)| of(pending)) {
             self.boot_prepass_rays.take()
         } else {
             None
@@ -400,10 +412,23 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
         D3D12_RESOURCE_STATE_COMMON,
     ).ok()?;
     crate::barriers::flush(list);
-    crate::barriers::card_copy_before(list, Some(source.resource), &buffer, false);
+    // A copy-only constant buffer cannot be named in a UAV access barrier.
+    // Preserve the copy dependency in both directions even without UAV access.
+    use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, Buffer, SYNC_COPY, record_buffers};
+    // SAFETY: validate_slice checked this live buffer and the range above.
+    let uav = unsafe { source.resource.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let writers = uav.then_some(source.resource);
+    if uav {
+        crate::barriers::card_copy_before(list, writers, &buffer, false);
+    } else {
+        record_buffers(list, &[Buffer::whole([SYNC_COPY; 2], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE], source.resource)]);
+    }
     // SAFETY: the validated source range and the dedicated destination are kept by the list.
     unsafe { list.list.CopyBufferRegion(&buffer, 0, source.resource, source.offset, size) };
-    crate::barriers::card_copy_after(list, Some(source.resource), &buffer);
+    crate::barriers::card_copy_after(list, writers, &buffer);
+    if !uav {
+        record_buffers(list, &[Buffer::whole([SYNC_COPY; 2], [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST], source.resource)]);
+    }
     list.mark_work();
     list.keep(source.resource);
     list.keep(&buffer);
@@ -1302,6 +1327,7 @@ fn present_armed(list: &HostList) {
             water_unused = counts.water_unused, glass_unused = counts.glass_unused,
             water_superseded = counts.water_superseded, glass_superseded = counts.glass_superseded,
             ring_miss = counts.ring_miss, predicated_captures = counts.predicated_captures,
+            frame_before = counts.frame_before,
             "LARP_RR_RAW_SURFACES"
         );
     }
@@ -1640,13 +1666,17 @@ mod tests {
         let lookup = |table, word| ((table, word) == RAYS).then_some(View::Unordered(producer as usize, 0, None));
         let frame = BootFrame { generation: state::boot_generation(), sequence: 1, id: 1, token: Token::STOCK };
         let next = BootFrame { sequence: 2, id: 2, ..frame };
+        let later = BootFrame { sequence: 3, id: 3, ..frame };
         let host = crate::host::host().unwrap();
 
         remember_boot_prepass(frame, render, &lookup).unwrap();
         assert!(seen().boot_rays.is_none(), "Prepass keeps only the pending title source");
         let other = host.new_list().unwrap();
-        assert!(!boot_dispatched(&other, next, Role::Cull, &forbidden));
+        assert!(!boot_dispatched(&other, later, Role::Cull, &forbidden));
         assert!(other.untouched(), "Cull on another frame leaves the pending source alone");
+        let retired = BootFrame { generation: frame.generation + 1, ..next };
+        assert!(!boot_dispatched(&other, retired, Role::Cull, &forbidden));
+        assert!(other.untouched() && seen().boot_prepass_rays.is_some(), "and so does one of another generation");
 
         let cull = host.new_list().unwrap();
         assert!(!boot_dispatched(&cull, frame, Role::Cull, &forbidden));
@@ -1665,6 +1695,17 @@ mod tests {
         assert!(seen().boot_prepass_rays.is_none(), "Resolve consumes the pending source");
         assert!(!boot_dispatched(&other, next, Role::Cull, &forbidden));
         assert!(other.untouched(), "Resolve avoids a snapshot when Cull was skipped");
+
+        // A present between the recording of Prepass and that of Cull: the words are still this frame's.
+        remember_boot_prepass(next, render, &lookup).unwrap();
+        let slipped = host.new_list().unwrap();
+        assert!(!boot_dispatched(&slipped, later, Role::Cull, &forbidden));
+        assert!(!slipped.untouched(), "Cull takes what the frame just before left");
+        assert!(seen().boot_prepass_rays.is_none(), "once");
+        remember_boot_prepass(next, render, &lookup).unwrap();
+        let (live, title) = boot_opaque_rays(&other, later, render).unwrap();
+        assert!(live == source.texture && title.is_some(), "and so does Resolve when Cull was skipped");
+        slipped.close();
         cull.close();
         other.close();
         release_paging_test_texture(producer);
@@ -1672,11 +1713,17 @@ mod tests {
 
     #[test]
     fn rrraw_gpu_water_bias_uses_a_dedicated_snapshot() {
+        for flags in [D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS] {
+            check_water_snapshot(flags);
+        }
+    }
+
+    fn check_water_snapshot(flags: D3D12_RESOURCE_FLAGS) {
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
         let size = surfaces::BIAS_BYTES as u64;
         let source = hit::make_buffer(
-            &host.device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE,
+            &host.device, size, D3D12_HEAP_TYPE_DEFAULT, flags,
             D3D12_RESOURCE_STATE_COMMON,
         ).unwrap();
         let (upload, mapped) = host.upload_buffer(crate::hostmem::Pool::Bind, size).unwrap();

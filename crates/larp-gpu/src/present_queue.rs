@@ -12,6 +12,7 @@
 //! 5,500+ draws of the next title frame (AMER #173). On a dedicated high-priority
 //! `DIRECT` `PresentQueue`, each frame-gen + Frame Warp UAV compute + `Present()`
 //! waits ONLY on the FG evaluation fence, never behind subsequent title draws.
+//! Streamline's swap chain has a queue of its own for another reason ([`create_for_streamline`]).
 //! For plain (non-FG) presents, `GRAPHICS` renders into a `staging` texture and
 //! `PresentQueue` copies `staging -> backbuffer` before `Present()`.
 //!
@@ -245,6 +246,12 @@ pub(crate) fn fallback_forced() -> bool {
     })
 }
 
+/// `LARP_PRESENT_QUEUE_PRIORITY=normal`: `PresentQueue` has the title queues' own
+/// priority. High (the default): the card leaves the title's work for a present.
+fn high_priority(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+}
+
 fn render_present_fallback(render_present: Option<i32>) -> Option<crate::nvapi::OutOfBandQueue> {
     use crate::nvapi::OutOfBandQueue;
     match render_present {
@@ -296,16 +303,30 @@ fn tag_out_of_band(queue: &ID3D12CommandQueue) {
 }
 
 fn create_queue_objects(device: &ID3D12Device) -> windows::core::Result<PresentQueue> {
+    let priority = if high_priority(std::env::var("LARP_PRESENT_QUEUE_PRIORITY").ok().as_deref()) {
+        D3D12_COMMAND_QUEUE_PRIORITY_HIGH
+    } else {
+        tracing::info!("presents: PresentQueue at normal priority (LARP_PRESENT_QUEUE_PRIORITY)");
+        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL
+    };
+    // SAFETY: plain D3D12 object creation.
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: priority.0,
+            ..Default::default()
+        })?
+    };
+    if out_of_band_wanted() && !crate::slfg::reflex_ready() {
+        tag_out_of_band(&queue);
+    }
+    around(device, queue)
+}
+
+/// `queue` with the fences and the event that order it against the graphics queue.
+fn around(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<PresentQueue> {
     // SAFETY: plain D3D12 object and Win32 event creation.
     unsafe {
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-            ..Default::default()
-        })?;
-        if out_of_band_wanted() && !crate::slfg::reflex_ready() {
-            tag_out_of_band(&queue);
-        }
         let behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let after: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let idle: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -322,6 +343,39 @@ fn create_queue_objects(device: &ID3D12Device) -> windows::core::Result<PresentQ
             quarantined: AtomicBool::new(false),
             plain: Mutex::new(Plain::default()),
         })
+    }
+}
+
+/// `LARP_SL_PRESENT_QUEUE` (on unless told not to): Streamline's swap chain presents on a queue of its own.
+fn streamline_wanted(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The queue to make Streamline's swap chain on, like the graphics queue `like`; `None` for that one itself.
+///
+/// DLSS frame generation blocks the queue its swap chain was made on until its work for the present is done
+/// (`sl_dlss_g.h`, `DLSSGQueueParallelismMode::eBlockPresentingClientQueue`, the only mode of D3D12). On the graphics
+/// queue the title's next frame stands behind that, and the time between frames follows it: steady figures, uneven
+/// steps. On a queue of its own only the present does. No picture is drawn on this queue, and nothing goes through
+/// [`PresentQueue::staging`]: Streamline hands out back buffers of its own that any queue may write.
+///
+/// Two orders keep what sharing the queue gave for nothing, both in `host::present_plain`: the present runs behind the
+/// list with the picture and the tags ([`PresentQueue::behind`]), and that list of the next frame behind this present
+/// ([`PresentQueue::before_copy`]), for it writes a back buffer and the copies Streamline keeps of the tags, which its
+/// pool hands out again without a wait of its own because it counts on one queue (`sl.chi/generic.cpp`, `ResourcePool`).
+pub(crate) fn create_for_streamline(device: &ID3D12Device, like: &ID3D12CommandQueue) -> Option<Arc<PresentQueue>> {
+    if !streamline_wanted(std::env::var("LARP_SL_PRESENT_QUEUE").ok().as_deref()) {
+        tracing::info!("Streamline: presents on the graphics queue (LARP_SL_PRESENT_QUEUE)");
+        return None;
+    }
+    // SAFETY: a live queue's description, and a plain queue made from it.
+    let made = unsafe { device.CreateCommandQueue::<ID3D12CommandQueue>(&like.GetDesc()) }.and_then(|queue| around(device, queue));
+    match made {
+        Ok(made) => Some(Arc::new(made)),
+        Err(e) => {
+            tracing::warn!(error = %e, "Streamline: no queue of its own for the presents; they stay on the graphics queue");
+            None
+        }
     }
 }
 
@@ -351,7 +405,7 @@ pub(crate) fn create(
         Ok(made) => {
             LOGGED.get_or_init(|| {
                 tracing::info!(
-                    "presents: dedicated high-priority PresentQueue active (LARP_PRESENT_QUEUE)"
+                    "presents: dedicated PresentQueue active (LARP_PRESENT_QUEUE)"
                 );
             });
             Some(Arc::new(made))
@@ -375,7 +429,8 @@ impl PresentQueue {
         self.quarantined.load(Acquire)
     }
 
-    fn behind(&self, graphics: &ID3D12CommandQueue) -> bool {
+    /// What comes to this queue from here on runs after all that `graphics` was given so far.
+    pub(crate) fn behind(&self, graphics: &ID3D12CommandQueue) -> bool {
         let waited = self
             .behind_sent
             // SAFETY: live queue and fence.
@@ -738,6 +793,75 @@ mod tests {
     fn the_present_queue_stays_in_band_unless_out_of_band_is_asked_for_explicitly() {
         for (value, asked) in [(None, false), (Some(""), false), (Some("0"), false), (Some("true"), false), (Some("1"), true), (Some(" 1 "), true)] {
             assert_eq!(out_of_band_asked(value), asked, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_present_queue_goes_ahead_of_the_title_unless_normal_priority_is_asked_for() {
+        for (value, high) in [(None, true), (Some(""), true), (Some("high"), true), (Some("normal"), false), (Some(" Normal "), false)] {
+            assert_eq!(high_priority(value), high, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn streamline_presents_on_a_queue_of_its_own_unless_told_not_to() {
+        for (value, own) in [(None, true), (Some(""), true), (Some("1"), true), (Some("on"), true), (Some("0"), false), (Some(" Off "), false), (Some("false"), false), (Some("no"), false)] {
+            assert_eq!(streamline_wanted(value), own, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn streamlines_block_holds_the_next_present_and_not_the_titles_next_frame() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no D3D12 host here");
+            return;
+        };
+        let device = &host.device;
+        // SAFETY: plain queues and fences of this test's own; signals stand for the lists.
+        unsafe {
+            let graphics: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("graphics queue");
+            let fence = || device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            let (hold, block, picture, shown) = (fence(), fence(), fence(), fence());
+            let reaches = |fence: &ID3D12Fence, value: u64| {
+                let started = std::time::Instant::now();
+                while fence.GetCompletedValue() < value && started.elapsed().as_secs() < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                fence.GetCompletedValue()
+            };
+            let settled = || std::thread::sleep(std::time::Duration::from_millis(50));
+            let own = create_for_streamline(device, &graphics).expect("a queue of its own");
+            let (like, made) = (graphics.GetDesc(), own.queue().GetDesc());
+            assert_eq!((made.Type, made.Priority, made.NodeMask), (like.Type, like.Priority, like.NodeMask));
+
+            // The first frame: its picture is still being drawn when it is presented.
+            assert!(own.before_copy(&graphics));
+            graphics.Wait(&hold, 1).expect("the picture takes its time");
+            graphics.Signal(&picture, 1).expect("the picture");
+            assert!(own.behind(&graphics));
+            let turn = own.present();
+            own.queue().Signal(&shown, 1).expect("the present");
+            // What DLSS frame generation does to the queue of the swap chain.
+            own.queue().Wait(&block, 1).expect("the block");
+            turn.presented();
+            settled();
+            assert_eq!(shown.GetCompletedValue(), 0, "presented before the picture was drawn");
+            hold.Signal(1).expect("the picture is drawn");
+            assert_eq!(reaches(&shown, 1), 1);
+
+            // The title's next frame runs beside the block; the list with its picture and tags waits for the end of it.
+            graphics.Signal(&picture, 2).expect("the title's own lists");
+            assert_eq!(reaches(&picture, 2), 2, "the title's next frame stood behind the present");
+            assert!(own.before_copy(&graphics));
+            graphics.Signal(&picture, 3).expect("the picture and the tags");
+            settled();
+            assert_eq!(picture.GetCompletedValue(), 2, "the tags were written while the last present read them");
+            block.Signal(1).expect("the block ends");
+            assert_eq!(reaches(&picture, 3), 3);
+            assert_eq!(own.idle(), DrainOutcome::Drained);
+            device.GetDeviceRemovedReason().expect("device health");
         }
     }
 

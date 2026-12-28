@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -41,9 +42,69 @@ pub(crate) struct PackedTarget<'a> {
     pub format: DXGI_FORMAT,
 }
 
-const ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
+const ROOT: &str = "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
 
-const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+
+/// The clamp when `LARP_RR_FIREFLY_CLAMP` is unset. The fixtures compare energies as the pass makes
+/// them, so tests start without it.
+const FIREFLY_CLAMP_DEFAULT: f32 = if cfg!(test) { 0.0 } else { 2.0 };
+
+static FIREFLY_CLAMP_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static FIREFLY_CLAMP_INIT: Once = Once::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLAMP: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+fn parse_firefly_clamp(raw: Option<&str>, default: f32) -> f32 {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default")) else {
+        return default;
+    };
+    if matches!(text.to_ascii_lowercase().as_str(), "off" | "none" | "0" | "0.0") {
+        return 0.0;
+    }
+    match text.parse::<f32>() {
+        Ok(v) if v.is_finite() && (0.10..=64.0).contains(&v) => v,
+        _ => {
+            tracing::warn!("LARP_RR_FIREFLY_CLAMP={text}: expected Off or a number in 0.10..=64.0; using {default}");
+            default
+        }
+    }
+}
+
+fn ensure_firefly_clamp_init() {
+    FIREFLY_CLAMP_INIT.call_once(|| {
+        let ceil = parse_firefly_clamp(std::env::var("LARP_RR_FIREFLY_CLAMP").ok().as_deref(), FIREFLY_CLAMP_DEFAULT);
+        FIREFLY_CLAMP_BITS.store(ceil.to_bits(), Ordering::Relaxed);
+        if ceil > 0.0 {
+            tracing::info!(firefly_clamp = ceil, "Beer RR: specular firefly clamp active (LARP_RR_FIREFLY_CLAMP)");
+        }
+    });
+}
+
+/// Returns the live Beer RR per-pixel HDR firefly clamp ceiling in exposure-normalized luma (`0.0` = Off).
+pub fn firefly_clamp() -> f32 {
+    #[cfg(test)]
+    if let Some(ceil) = TEST_CLAMP.get() {
+        return ceil;
+    }
+    ensure_firefly_clamp_init();
+    f32::from_bits(FIREFLY_CLAMP_BITS.load(Ordering::Relaxed))
+}
+
+/// Live-updates the Beer RR per-pixel HDR firefly clamp ceiling (`0.0` = Off; applies next frame).
+pub fn set_firefly_clamp(ceil: f32) {
+    ensure_firefly_clamp_init();
+    let clamped = if ceil.is_finite() && ceil > 0.0 {
+        ceil.clamp(0.10, 64.0)
+    } else {
+        0.0
+    };
+    FIREFLY_CLAMP_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    tracing::info!(firefly_clamp = clamped, "Beer RR: specular firefly clamp updated live");
+}
 
 pub(super) const PACKING: &str = r#"
 uint pack_title_rgb9e5(float3 color) {
@@ -58,6 +119,27 @@ uint pack_title_rgb9e5(float3 color) {
     return m.r | (m.g << 9u) | (m.b << 18u) | exponent;
 }
 
+// What a sample counts for before it is weighed. NaN and negative values become 0. Infinity, a very bright
+// sample, stays bright: a 0 there shows as a black hole.
+float3 finite_radiance(float3 color) {
+#ifdef RR_BRIGHT_TO_BLACK
+    return isfinite(color) ? max(color, 0.0) : 0.0;
+#else
+    return min(max(color, 0.0), 65504.0);
+#endif
+}
+
+// The same of a layer's sample, glass's or water's: one brighter than 48 is brought down to 48 with its hue.
+float3 layer_radiance(float3 color) {
+#ifdef RR_BRIGHT_TO_BLACK
+    if (!all(color > -65000.0 && color < 48.0)) color = 0.0;
+    return color;
+#else
+    color = finite_radiance(color);
+    return color * (48.0 / max(48.0, max(color.r, max(color.g, color.b))));
+#endif
+}
+
 float tint_scale(uint flags) {
     return asfloat(0x3f800000u | (flags >> 8u));
 }
@@ -65,14 +147,37 @@ float tint_scale(uint flags) {
 
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 
+/// [`PACKING`] with the numbers of `LARP_RR_RAW_KEEP_FILTER` and `LARP_RR_RAW_STRAY_LIMIT` ahead of it; with both off
+/// it is [`PACKING`] itself, so the pass is the one it was.
+///
+/// Both rules are Beer 0.15.5's (GPL-3.0-or-later).
+fn packing() -> &'static str {
+    static MADE: OnceLock<String> = OnceLock::new();
+    MADE.get_or_init(|| helpers_with(crate::perf_flags::rr_raw_keep_filter(), crate::perf_flags::rr_raw_stray_limit()))
+}
+
+fn helpers_with(keep: Option<crate::perf_flags::KeepFilter>, stray: Option<crate::perf_flags::StrayLimit>) -> String {
+    let mut text = String::new();
+    if let Some(keep) = keep {
+        text.push_str(&format!("#define RR_KEEP_FROM {:?}\n#define RR_KEEP_TO {:?}\n", keep.rough[0], keep.rough[1]));
+    }
+    if let Some(crate::perf_flags::StrayLimit { times, floor, grain, rough }) = stray {
+        text.push_str(&format!(
+            "#define RR_STRAY_TIMES {times:?}\n#define RR_STRAY_FLOOR {floor:?}\n#define RR_STRAY_GRAIN {grain:?}\n#define RR_STRAY_ROUGH {rough:?}\n"
+        ));
+    }
+    text.push_str(PACKING);
+    text
+}
+
 fn pass() -> Result<&'static ComputePass, &'static str> {
-    cached_pass(&PASS, ROOT, PACKING, SOURCE)
+    cached_pass(&PASS, ROOT, packing(), SOURCE)
 }
 
 fn counting_pass() -> Result<&'static ComputePass, &'static str> {
     static COUNTING: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
     static HELPERS: OnceLock<String> = OnceLock::new();
-    let helpers = HELPERS.get_or_init(|| format!("#define RR_COUNT_WORDS 1\n{PACKING}"));
+    let helpers = HELPERS.get_or_init(|| format!("#define RR_COUNT_WORDS 1\n{}", packing()));
     cached_pass(&COUNTING, COUNTS_ROOT, helpers, SOURCE)
 }
 
@@ -83,11 +188,11 @@ fn blended_pass(count_words: bool) -> Result<&'static ComputePass, &'static str>
     static COUNT_HELPERS: OnceLock<String> = OnceLock::new();
     if count_words {
         let helpers = COUNT_HELPERS.get_or_init(|| {
-            format!("#define RR_BLEND_UNIT 1\n#define RR_COUNT_WORDS 1\n{PACKING}")
+            format!("#define RR_BLEND_UNIT 1\n#define RR_COUNT_WORDS 1\n{}", packing())
         });
         cached_pass(&BLENDED_COUNTS, COUNTS_ROOT, helpers, SOURCE)
     } else {
-        let helpers = HELPERS.get_or_init(|| format!("#define RR_BLEND_UNIT 1\n{PACKING}"));
+        let helpers = HELPERS.get_or_init(|| format!("#define RR_BLEND_UNIT 1\n{}", packing()));
         cached_pass(&BLENDED, ROOT, helpers, SOURCE)
     }
 }
@@ -130,7 +235,7 @@ pub(crate) struct Plan<'a> {
     slot: DescriptorSlot,
     reads: [ReadView<'a>; 6],
     writes: [WriteView<'a>; 2],
-    words: [u32; 12],
+    words: [u32; 13],
     groups: [u32; 2],
     counts: Option<(u64, WordBuffers)>,
 }
@@ -227,7 +332,7 @@ fn bindings<'a>(
     targets: [PackedTarget<'a>; 2],
     extent: [u32; 2],
     settings: Params<'a>,
-) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 12]), &'static str> {
+) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 13]), &'static str> {
     let blend = settings.force_unit_factor;
     if !(0.0..=1.0).contains(&blend) {
         return Err("raw reflection unit-factor blend must be finite and in 0.0..=1.0");
@@ -280,6 +385,7 @@ fn bindings<'a>(
         extent[0],
         extent[1],
         u32::from(half),
+        firefly_clamp().to_bits(),
     ];
     Ok((reads, outputs, words))
 }
@@ -344,6 +450,21 @@ pub(super) struct ComputePass {
     ring: Arc<DescriptorRing>,
 }
 
+/// What [`RADIANCE_SWITCH`] is by itself.
+const BRIGHT_STAYS_BRIGHT: bool = true;
+
+/// `keep`: a very bright sample of a reflection stays bright. `black`: it becomes 0, as in 2.1.0.
+///
+/// After pull request 554 of larp-more-better (Bionov, GPL-3.0-or-later), without its way back.
+const RADIANCE_SWITCH: &str = "LARP_RR_RAW_BRIGHT";
+
+/// The way back's define in the passes' helpers.
+pub(super) const BRIGHT_TO_BLACK: &str = "#define RR_BRIGHT_TO_BLACK 1\n";
+
+fn bright_stays_bright(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in(RADIANCE_SWITCH, value, &["keep", "black"]).map_or(BRIGHT_STAYS_BRIGHT, |word| word == "keep")
+}
+
 pub(super) fn cached_pass(
     pass: &'static OnceLock<Result<ComputePass, &'static str>>,
     root: &str,
@@ -361,9 +482,12 @@ pub(super) fn cached_pass(
             .map_err(|_| "raw reflection descriptor ring creation failed")
     });
     let ring = ring.as_ref().map_err(|&why| why)?;
-    pass.get_or_init(|| ComputePass::new(&host.device, ring.clone(), root, helpers, source))
-        .as_ref()
-        .map_err(|&why| why)
+    pass.get_or_init(|| {
+        let before = if bright_stays_bright(std::env::var_os(RADIANCE_SWITCH).as_deref()) { "" } else { BRIGHT_TO_BLACK };
+        ComputePass::new(&host.device, ring.clone(), root, &format!("{before}{helpers}"), source)
+    })
+    .as_ref()
+    .map_err(|&why| why)
 }
 
 #[derive(Clone, Copy)]
@@ -667,6 +791,8 @@ pub(super) enum ReadView<'a> {
     Texture(Option<&'a ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC),
     Raw(Option<BufferSlice<'a>>),
     Stamp(&'a ID3D12Resource),
+    /// A texture that stays in unordered access, read through such a view.
+    Unordered(&'a ID3D12Resource, DXGI_FORMAT),
 }
 
 impl<'a> ReadView<'a> {
@@ -698,7 +824,7 @@ impl<'a> ReadView<'a> {
         match self {
             Self::Texture(resource, _) => *resource,
             Self::Raw(slice) => slice.as_ref().map(|slice| slice.resource),
-            Self::Stamp(resource) => Some(resource),
+            Self::Stamp(resource) | Self::Unordered(resource, _) => Some(resource),
         }
     }
 
@@ -706,6 +832,9 @@ impl<'a> ReadView<'a> {
         match self {
             Self::Texture(resource, desc) => unsafe {
                 device.CreateShaderResourceView(*resource, Some(desc), at)
+            },
+            Self::Unordered(resource, format) => unsafe {
+                WriteView { resource: Some(resource), format: *format, elements: None }.write(device, at)
             },
             Self::Raw(_) | Self::Stamp(_) => {
                 let (first, count) = match self {
@@ -1033,6 +1162,7 @@ cbuffer Set : register(b0) {
     uint width;
     uint height;
     uint half_rays;
+    float firefly_ceil;
 };
 Texture2D<float4> samples : register(t0);
 Texture2D<uint> rays : register(t1);
@@ -1051,6 +1181,10 @@ static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 
 groupshared float2 tile_yr[1024];
 groupshared uint tile_n[1024];
+#ifdef RR_STRAY_TIMES
+// The strongest channel of the sample: a blue lamp counts a fourteenth in the luminance and would pass for a dim one.
+groupshared float tile_peak[1024];
+#endif
 groupshared float w2_tile[576];
 groupshared float w1m_tile[256];
 groupshared uint tile_has_traced;
@@ -1087,6 +1221,87 @@ static const int NORMAL_DOT_MIN = 235009;
 #ifdef RR_BLEND_UNIT
 float blend_factor(float factor) {
     return factor * (1.0 - unit_factor_blend) + unit_factor_blend;
+}
+#endif
+
+float3 clamp_firefly(float3 rgb, float ceil_ev, float out_scale, float exp_v, bool valid_params) {
+    if (!(ceil_ev > 0.0) || !valid_params)
+        return rgb;
+    float ev_luma = (dot(rgb, LUMA) / out_scale) * exp_v;
+    float knee = ceil_ev * 0.5;
+    if (isfinite(ev_luma) && ev_luma > knee) {
+        float excess = ev_luma - knee;
+        float compressed = knee + (excess * knee) / (excess + knee);
+        rgb *= (compressed / ev_luma);
+    }
+    return rgb;
+}
+
+#ifdef RR_STRAY_TIMES
+// LARP_RR_RAW_STRAY_LIMIT: the most the strongest channel y of a traced sample may be, compared as the title's own
+// filter weighs a luminance, y / (1 + s1 y).
+// A grainy surface (wet asphalt, scratched varnish) faces another way in every pixel, so no neighbour is alike and
+// nothing vouches for a sample or against it by likeness. Here all traced samples of the 5 x 5 around the pixel speak,
+// whichever way they face: RR_STRAY_TIMES times their mean without the brightest one, plus RR_STRAY_FLOOR of the most.
+// What a line or a patch of light puts there stays, as its neighbours are lit too; a ray that met a lamp by chance does
+// not. Where the surface is flat and smooth the limit is lifted: a mirror's single points are the picture in it.
+float stray_limit(uint lx, uint ly, float r0, int3 n0, float s1) {
+    float sum = 0.0;
+    float most = 0.0;
+    float turn = 0.0;
+    float count = 0.0;
+    // (a ray that serves four pixels is met once: every second pixel, twice as far)
+    int stride = half_rays != 0u ? 2 : 1;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0)
+                continue;
+            uint slot = uint(int(ly) + dy * stride) * 32u + uint(int(lx) + dx * stride);
+            float2 yrn = tile_yr[slot];
+            if (yrn.y < 0.0 || abs(yrn.y - r0) > 0.3)
+                continue;
+            float v = tile_peak[slot] / (1.0 + s1 * tile_peak[slot]);
+            sum += v;
+            most = max(most, v);
+            turn += 1.0 - float(dot(unpack_n10(tile_n[slot]), n0)) * (1.0 / 261121.0);
+            count += 1.0;
+        }
+    }
+    float grain = turn / max(count, 1.0);
+    float asked = max(smoothstep(RR_STRAY_GRAIN, RR_STRAY_GRAIN * 3.0, grain), smoothstep(RR_STRAY_ROUGH, RR_STRAY_ROUGH * 2.5, r0));
+    float top = 1.0 / max(s1, 1e-30);
+    float limit = RR_STRAY_TIMES * max(sum - most, 0.0) / max(count - 1.0, 1.0) + RR_STRAY_FLOOR * top;
+    // With fewer than six samples around it (a thin thing, an edge) there is nothing to judge by.
+    return count >= 6.0 && s1 > 0.0 ? lerp(top, min(limit, top), asked) : top;
+}
+
+// What stays of a sample whose strongest channel is y under that limit.
+float stray_keep(float y, float limit, float s1) {
+    float v = y / (1.0 + s1 * y);
+    return v > limit ? limit / v : 1.0;
+}
+#endif
+
+#ifdef RR_KEEP_FROM
+float3 unpack_title_rgb9e5(uint word) {
+    return float3(word & 511u, (word >> 9u) & 511u, (word >> 18u) & 511u) * exp2(float(word >> 27u) - 24.0);
+}
+#endif
+
+#ifdef RR_KEEP_FROM
+// What the title stored, without the tint of the stored form.
+float3 title_made(uint word) {
+    return unpack_title_rgb9e5(word) / float3((flags & 16u) != 0u ? tint_scale(flags) : 1.0, 1.0, 1.0);
+}
+
+// The title's own stored sample under the ceiling of ours; bit for bit as it was where it is under it already.
+uint under_the_ceiling(uint word, float out_scale, float exp_v, bool valid_params) {
+    float3 was = title_made(word);
+    float3 now = clamp_firefly(was, firefly_ceil, out_scale, exp_v, valid_params);
+    if (all(now == was))
+        return word;
+    now.r = (flags & 16u) != 0u ? now.r * tint_scale(flags) : now.r;
+    return pack_title_rgb9e5(now);
 }
 #endif
 
@@ -1145,6 +1360,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
             int2 coord = base + int2(lx, ly);
             bool inside = coord.x >= 0 && coord.y >= 0 && coord.x < dims.x && coord.y < dims.y;
             float2 yr = float2(0.0, -1.0);
+            float peak = 0.0;
             uint npack = 0u;
             if (inside) {
                 uint word = rays[half_rays ? (uint2(coord) >> 1) : uint2(coord)];
@@ -1156,17 +1372,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
                     if (isfinite(mat.a) && mat.a >= 0.0 && mat.a <= 1.0) {
                         bool own = ox == 0u && oy == 0u;
                         float3 c = own ? own_rgb : samples[uint2(coord)].rgb;
-                        c = isfinite(c) ? max(c, 0.0) : 0.0;
+                        c = finite_radiance(c);
                         if (own) {
                             InterlockedOr(tile_has_traced, 1u);
                         }
                         uint3 b = uint3(saturate(mat.rgb) * 255.0 + 0.5);
                         yr = float2(dot(c, LUMA), mat.a);
+                        peak = max(c.r, max(c.g, c.b));
                         npack = pack_n10(decode_normal(b.r | (b.g << 8) | (b.b << 16)));
                     }
                 }
             }
             tile_yr[ly * 32u + lx] = yr;
+#ifdef RR_STRAY_TIMES
+            tile_peak[ly * 32u + lx] = peak;
+#endif
             tile_n[ly * 32u + lx] = npack;
         }
     }
@@ -1203,9 +1423,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 #ifdef RR_BLEND_UNIT
                 scale = blend_factor(scale);
 #endif
-                raw = (isfinite(raw) ? max(raw, 0.0) : 0.0) * scale;
+                raw = finite_radiance(raw) * scale;
             }
-            store_sample(dtid.xy, filled ? 0.0 : raw);
+            store_sample(dtid.xy, filled ? 0.0 : clamp_firefly(raw, firefly_ceil, out_scale, exp_v, valid_params));
         }
         return;
     }
@@ -1267,13 +1487,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     uint wy = gtid.y + 4u;
     float2 yr0 = tile_yr[ly * 32u + lx];
     if (!valid_roughness) {
-        store_sample(dtid.xy, filled ? 0.0 : own_rgb);
+        store_sample(dtid.xy, filled ? 0.0 : clamp_firefly(own_rgb, firefly_ceil, out_scale, exp_v, valid_params));
         return;
     }
 
     float y0 = yr0.x;
     float r0 = yr0.y;
     int3 n0 = unpack_n10(tile_n[ly * 32u + lx]);
+#ifdef RR_KEEP_FROM
+    // LARP_RR_RAW_KEEP_FILTER: what the title made of it by its neighbours and its past is there already.
+    float keep = smoothstep(RR_KEEP_FROM, RR_KEEP_TO, r0);
+    // It goes under the same ceiling as the ray does: with one of the two held down and the other not, a surface whose
+    // roughness changes from pixel to pixel shows bright specks wherever a highlight passes the ceiling.
+    if (keep >= 1.0) {
+        if (firefly_ceil > 0.0) {
+            lit[dtid.xy] = under_the_ceiling(lit[dtid.xy], out_scale, exp_v, valid_params);
+            if ((flags & 32u) != 0u)
+                second_lit[dtid.xy] = under_the_ceiling(second_lit[dtid.xy], out_scale, exp_v, valid_params);
+        }
+        return;
+    }
+#endif
 #ifdef RR_BLEND_UNIT
     int wr = 4;
 #else
@@ -1304,13 +1538,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 #ifdef RR_BLEND_UNIT
     factor = blend_factor(factor);
 #endif
-    float3 weighted = isfinite(own_rgb) ? max(own_rgb, 0.0) : 0.0;
-    store_sample(dtid.xy, weighted * factor);
+    float3 weighted = finite_radiance(own_rgb);
+#ifdef RR_STRAY_TIMES
+    factor *= stray_keep(tile_peak[ly * 32u + lx], stray_limit(lx, ly, r0, n0, s1), s1);
+#endif
+    float3 told = clamp_firefly(weighted * factor, firefly_ceil, out_scale, exp_v, valid_params);
+#ifdef RR_KEEP_FROM
+    told = lerp(told, clamp_firefly(title_made(lit[dtid.xy]), firefly_ceil, out_scale, exp_v, valid_params), keep);
+#endif
+    store_sample(dtid.xy, told);
 }
 "#;
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -1318,10 +1559,10 @@ pub(super) mod tests {
 
     use super::*;
 
-    pub(in super::super) const READ: D3D12_RESOURCE_STATES =
+    pub(crate) const READ: D3D12_RESOURCE_STATES =
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    pub(in super::super) struct Fixture {
+    pub(crate) struct Fixture {
         pub device: ID3D12Device,
         pub list: ID3D12GraphicsCommandList,
         queue: ID3D12CommandQueue,
@@ -1331,25 +1572,60 @@ pub(super) mod tests {
         uploads: Vec<ID3D12Resource>,
     }
 
-    pub(in super::super) struct Readback {
+    pub(crate) struct Readback {
         resource: ID3D12Resource,
         size: [u32; 2],
         bpp: usize,
     }
 
-    pub(in super::super) fn packed(resource: &ID3D12Resource) -> PackedTarget<'_> {
+    pub(crate) fn packed(resource: &ID3D12Resource) -> PackedTarget<'_> {
         PackedTarget {
             resource,
             format: DXGI_FORMAT_R32_UINT,
         }
     }
 
-    pub(in super::super) fn bytes_u32(words: impl IntoIterator<Item = u32>) -> Vec<u8> {
+    pub(crate) fn bytes_u32(words: impl IntoIterator<Item = u32>) -> Vec<u8> {
         words.into_iter().flat_map(u32::to_le_bytes).collect()
     }
 
-    pub(in super::super) fn bytes_u16(words: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    pub(crate) fn bytes_u16(words: impl IntoIterator<Item = u16>) -> Vec<u8> {
         words.into_iter().flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// A half float's value.
+    pub(crate) fn from_half(bits: u16) -> f32 {
+        let sign = if bits >> 15 == 0 { 1.0 } else { -1.0 };
+        let (exponent, fraction) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023) / 1024.0);
+        sign * match exponent {
+            0 => fraction * 2f32.powi(-14),
+            31 if fraction == 0.0 => f32::INFINITY,
+            31 => f32::NAN,
+            _ => (1.0 + fraction) * 2f32.powi(exponent - 15),
+        }
+    }
+
+    /// The half float nearest to `value`, for what fits in one.
+    pub(crate) fn to_half(value: f32) -> u16 {
+        let size = value.abs();
+        assert!(size <= 65504.0);
+        let word = if size < 2f32.powi(-14) {
+            (size * 2f32.powi(24)).round() as u16
+        } else {
+            let exponent = (size.to_bits() >> 23) as i32 - 127;
+            // A fraction that rounds up to one carries into the exponent.
+            ((exponent + 15) as u16) * 1024 + ((size / 2f32.powi(exponent) - 1.0) * 1024.0).round() as u16
+        };
+        word | u16::from(value.is_sign_negative()) << 15
+    }
+
+    #[test]
+    fn rrraw_half_floats_come_back() {
+        for bits in (0..0x7c00).chain(0x8000..0xfc00) {
+            assert_eq!(to_half(from_half(bits)), bits);
+        }
+        assert_eq!([1.0, 0.5, -2.0, 65504.0, 1.9999].map(to_half), [0x3c00, 0x3800, 0xc000, 0x7bff, 0x4000]);
+        assert!(from_half(0x7c00).is_infinite() && from_half(0x7e00).is_nan());
     }
 
     impl Fixture {
@@ -1387,7 +1663,7 @@ pub(super) mod tests {
             }
         }
 
-        pub(in super::super) fn pass(
+        pub(crate) fn pass(
             &self,
             root: &str,
             helpers: &str,
@@ -1517,7 +1793,7 @@ pub(super) mod tests {
             texture
         }
 
-        pub(in super::super) fn dispatch(
+        pub(crate) fn dispatch(
             &mut self,
             pass: &ComputePass,
             reads: &[ReadView<'_>],
@@ -1659,7 +1935,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(in super::super) fn r11g11b10_power(exponent: u32) -> u32 {
+    pub(crate) fn r11g11b10_power(exponent: u32) -> u32 {
         ((exponent + 15) << 6) | ((exponent + 15) << 17) | ((exponent + 15) << 27)
     }
 
@@ -1677,7 +1953,18 @@ pub(super) mod tests {
 
     impl EnergyTextures {
         fn make(f: &mut Fixture, exponents: &[u32], rays: &[u32], roughness: &[f32]) -> Self {
-            let extent = [exponents.len() as u32, 1];
+            let facing = vec![[1.0f32, 251.0 / 255.0, 127.0 / 255.0]; exponents.len()];
+            Self::make_facing(f, exponents.len() as u32, exponents, rays, roughness, &facing)
+        }
+
+        /// The same with rows of `width` pixels, each facing its own way ([`facing`]).
+        fn make_facing(f: &mut Fixture, width: u32, exponents: &[u32], rays: &[u32], roughness: &[f32], normals: &[[f32; 3]]) -> Self {
+            Self::make_stored(f, width, exponents, rays, roughness, normals, SENTINEL)
+        }
+
+        /// The same where the title has stored the word `stored` in every pixel.
+        fn make_stored(f: &mut Fixture, width: u32, exponents: &[u32], rays: &[u32], roughness: &[f32], normals: &[[f32; 3]], stored: u32) -> Self {
+            let extent = [width, exponents.len() as u32 / width];
             let samples = f.texture(
                 extent,
                 DXGI_FORMAT_R11G11B10_FLOAT,
@@ -1699,9 +1986,7 @@ pub(super) mod tests {
                     extent,
                     DXGI_FORMAT_R32G32B32A32_FLOAT,
                     16,
-                    &bytes_u32(roughness.iter().flat_map(|&r| {
-                        [1.0f32, 251.0 / 255.0, 127.0 / 255.0, r].map(f32::to_bits)
-                    })),
+                    &bytes_u32(roughness.iter().zip(normals).flat_map(|(&r, &[x, y, z])| [x, y, z, r].map(f32::to_bits))),
                     READ,
                     false,
                 );
@@ -1718,7 +2003,7 @@ pub(super) mod tests {
                     extent,
                     DXGI_FORMAT_R32_UINT,
                     4,
-                    &bytes_u32(std::iter::repeat_n(SENTINEL, exponents.len())),
+                    &bytes_u32(std::iter::repeat_n(stored, exponents.len())),
                     UAV,
                     true,
                 )
@@ -1881,6 +2166,194 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn rrraw_energy_keeps_an_infinite_sample_bright_and_drops_nan() {
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, PACKING, SOURCE);
+        let before = f.pass(ROOT, &format!("{BRIGHT_TO_BLACK}{PACKING}"), SOURCE);
+        // An exponent of 16 is the format's infinity.
+        let make = |f: &mut Fixture| EnergyTextures::make(f, &[16], &[0x40000000], &[0.5]);
+        let (infinite, black) = (make(&mut f), make(&mut f));
+        let mut nan = EnergyTextures::make(&mut f, &[0], &[0x40000000], &[0.5]);
+        let samples = f.texture(
+            [1, 1],
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            4,
+            &bytes_u32([r11g11b10_power(16) | 1 | (1 << 11) | (1 << 22)]),
+            READ,
+            false,
+        );
+        // The list still writes the texture it replaces, so that one lives until the list has run.
+        let replaced = std::mem::replace(&mut nan.samples, samples);
+        for (textures, pass) in [(&infinite, &pass), (&nan, &pass), (&black, &before)] {
+            textures.dispatch(&mut f, pass, [1.0, 1.0, 1.0], 0.0);
+        }
+        let results = [infinite.read(&f), nan.read(&f), black.read(&f)];
+        f.run();
+        drop(replaced);
+        for (reads, expected) in results.iter().zip([65408.0, 0.0, 0.0]) {
+            for read in reads {
+                assert_eq!(red(read.u32_words()[0]), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn rrraw_bright_samples_go_black_only_where_asked() {
+        let says = |value: &str| bright_stays_bright(Some(std::ffi::OsStr::new(value)));
+        assert!(bright_stays_bright(None));
+        assert!(says("keep") && says("") && says("dim"), "a word it does not know changes nothing");
+        assert!(!says("black") && !says(" BLACK "));
+    }
+
+    /// The three bytes of a surface that leans by `x` and `y` (the octahedral pair, -1..1).
+    fn facing(x: f32, y: f32) -> [f32; 3] {
+        let [x, y] = [x, y].map(|v| ((v + 1.0) * 0.5 * 4095.0).round() as u32);
+        let p = x | y << 12;
+        [p & 255, p >> 8 & 255, p >> 16].map(|b| b as f32 / 255.0)
+    }
+
+    /// One pixel's ray meets a lamp. On a grainy surface it is drawn down to those around it, on a flat smooth one it is
+    /// the picture in a mirror and stays; and a patch of light stays on the grainy one too, a thin line nearly whole.
+    #[test]
+    fn a_stray_ray_goes_on_a_grainy_surface_and_a_mirror_and_a_patch_of_light_stay() {
+        const N: usize = 9;
+        let mut f = Fixture::new();
+        let plain = f.pass(ROOT, PACKING, SOURCE);
+        let limited = f.pass(ROOT, &helpers_with(None, Some(crate::perf_flags::STRAY_LIMIT)), SOURCE);
+        let light = |lit: &dyn Fn(usize, usize) -> bool| -> Vec<u32> { (0..N * N).map(|i| if lit(i % N, i / N) { 6 } else { 0 }).collect() };
+        let point = light(&|x, y| x == 4 && y == 4);
+        let line = light(&|x, _| x == 4);
+        let patch = light(&|x, y| (3..6).contains(&x) && (3..6).contains(&y));
+        let flat = vec![facing(0.0, 0.0); N * N];
+        // Neighbours lean about twenty degrees apart.
+        let grainy: Vec<_> = (0..N * N).map(|i| [facing(0.15, 0.0), facing(-0.15, 0.1), facing(0.0, -0.18)][(i % N + i / N * 2) % 3]).collect();
+        let mut asked = Vec::new();
+        for (what, exponents, normals, roughness) in [
+            ("mirror", &point, &flat, 0.02),
+            ("wet asphalt", &point, &grainy, 0.05),
+            ("worn varnish", &point, &flat, 0.25),
+            ("line", &line, &grainy, 0.05),
+            ("patch", &patch, &grainy, 0.05),
+        ] {
+            let read = [&plain, &limited].map(|pass| {
+                let textures = EnergyTextures::make_facing(&mut f, N as u32, exponents, &[0; N * N], &[roughness; N * N], normals);
+                textures.dispatch(&mut f, pass, [0.01, 0.0001, 16.0], 0.0);
+                let read = textures.read(&f);
+                (textures, read)
+            });
+            asked.push((what, read));
+        }
+        f.run();
+        for (what, read) in &asked {
+            let [before, after] = read.each_ref().map(|(_, r)| r[0].u32_words().into_iter().map(red).collect::<Vec<f32>>());
+            let kept = after[4 * N + 4] / before[4 * N + 4];
+            match *what {
+                "mirror" | "patch" => assert_eq!(after, before, "{what}"),
+                "line" => assert!(kept > 0.75, "{what}: {kept}"),
+                _ => {
+                    assert!(kept < 0.4, "{what}: {kept}");
+                    assert_eq!(after[4 * N + 3], before[4 * N + 3], "{what}: its neighbour is as it was");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rough_surface_keeps_what_the_title_made_and_a_mirror_its_own_ray() {
+        const N: usize = 9;
+        let mut f = Fixture::new();
+        let kept = f.pass(ROOT, &helpers_with(Some(crate::perf_flags::KEEP_FILTER), None), SOURCE);
+        let plain = f.pass(ROOT, PACKING, SOURCE);
+        let mut of = |pass: &ComputePass, rough: f32| {
+            let textures = EnergyTextures::make_facing(&mut f, N as u32, &[0; N * N], &[0; N * N], &[rough; N * N], &[[0.0, 0.0, 1.0]; N * N]);
+            textures.dispatch(&mut f, pass, [0.01, 0.0001, 16.0], 0.0);
+            let read = textures.read(&f);
+            (textures, read)
+        };
+        let made = [of(&kept, 0.05), of(&plain, 0.05), of(&kept, 0.6), of(&kept, 0.225)];
+        f.run();
+        let [mirror, own, rough, between] = made.each_ref().map(|(_, r)| r[0].u32_words()[4 * N + 4]);
+        assert_eq!(mirror, own, "a mirror shows this frame's ray");
+        assert_ne!(own, SENTINEL);
+        assert_eq!(rough, SENTINEL, "what the title wrote stays");
+        assert!(between != SENTINEL && between != own, "halfway there is some of both");
+    }
+
+    /// The specks on a glossy white door: a bright highlight, held down on the ray's pixels and not on the title's.
+    #[test]
+    fn a_highlight_goes_under_the_same_ceiling_on_every_roughness() {
+        const N: usize = 9;
+        let mut f = Fixture::new();
+        let kept = f.pass(ROOT, &helpers_with(Some(crate::perf_flags::KEEP_FILTER), None), SOURCE);
+        // The scene's light, 2 to the third, by the ray and by what the title stored alike.
+        let bright = 8.0f32;
+        // 256 times 2 to the power of 19 - 24, in all three channels.
+        let stored = 256 | 256 << 9 | 256 << 18 | 19 << 27;
+        let mut made = Vec::new();
+        for ceil in [0.0f32, 2.0] {
+            for rough in [0.05f32, 0.2, 0.225, 0.25, 0.6] {
+                let facing = [[0.0, 0.0, 1.0]; N * N];
+                let textures = EnergyTextures::make_stored(&mut f, N as u32, &[3; N * N], &[0x80000000; N * N], &[rough; N * N], &facing, stored);
+                TEST_CLAMP.set(Some(ceil));
+                textures.dispatch(&mut f, &kept, [0.01, 0.0001, 16.0], 0.0);
+                TEST_CLAMP.set(None);
+                let read = textures.read(&f);
+                made.push((ceil, rough, textures, read));
+            }
+        }
+        f.run();
+        let light = |word: u32| ((word >> 9) & 0x1ff) as f32 * 2f32.powi((word >> 27) as i32 - 24);
+        let of = |ceil: f32| -> Vec<(f32, f32)> {
+            made.iter().filter(|m| m.0 == ceil).map(|(_, rough, _, read)| (*rough, light(read[0].u32_words()[4 * N + 4]))).collect()
+        };
+        for (rough, light) in of(0.0) {
+            assert!((light - bright).abs() < bright * 0.02, "no ceiling, roughness {rough}: {light}");
+        }
+        let held = of(2.0);
+        let least = held.iter().map(|h| h.1).fold(f32::MAX, f32::min);
+        let most = held.iter().map(|h| h.1).fold(0.0, f32::max);
+        assert!(most < bright && most - least < most * 0.03, "one ceiling for all: {held:?}");
+    }
+
+    /// A pure blue lamp has a fourteenth of a white one's luminance; its stray ray is drawn down all the same.
+    #[test]
+    fn a_stray_blue_ray_goes_as_a_red_one_does() {
+        const N: usize = 9;
+        let mut f = Fixture::new();
+        let limited = f.pass(ROOT, &helpers_with(None, Some(crate::perf_flags::STRAY_LIMIT)), SOURCE);
+        let grainy: Vec<_> = (0..N * N).map(|i| [facing(0.15, 0.0), facing(-0.15, 0.1), facing(0.0, -0.18)][(i % N + i / N * 2) % 3]).collect();
+        // R11G11B10: 6 + 6 + 5 bits of mantissa, five of exponent each; 64 in one channel alone, 1 in all of the others.
+        let one = |n: u32| (n + 15) << 6 | (n + 15) << 17 | (n + 15) << 27;
+        // (the list still copies into the texture that is replaced: let go before it ran, it takes the card down)
+        let mut replaced = Vec::new();
+        let kept = [(6 + 15) << 6, (6 + 15) << 27].map(|lamp| {
+            let mut textures = EnergyTextures::make_facing(&mut f, N as u32, &[0; N * N], &[0; N * N], &[0.05; N * N], &grainy);
+            let words = (0..N * N).map(|i| if i == 4 * N + 4 { lamp } else { one(0) });
+            let lamp = f.texture(textures.extent, DXGI_FORMAT_R11G11B10_FLOAT, 4, &bytes_u32(words), READ, false);
+            replaced.push(std::mem::replace(&mut textures.samples, lamp));
+            textures.dispatch(&mut f, &limited, [0.01, 0.0001, 16.0], 0.0);
+            let read = textures.read(&f);
+            (textures, read)
+        });
+        f.run();
+        let strongest = |word: u32| [0, 9, 18].map(|at| word >> at & 0x1ff).into_iter().max().unwrap() as f32 * 2.0f32.powi((word >> 27) as i32 - 24);
+        let [red, blue] = kept.each_ref().map(|(_, r)| strongest(r[0].u32_words()[4 * N + 4]));
+        assert!(red < 64.0 * 0.4 && blue < 64.0 * 0.4, "drawn down: {red} {blue}");
+    }
+
+    #[test]
+    fn the_rules_stand_ahead_of_the_helpers_and_none_leaves_them_as_they_were() {
+        assert_eq!(helpers_with(None, None), PACKING);
+        assert_eq!(
+            helpers_with(Some(crate::perf_flags::KEEP_FILTER), Some(crate::perf_flags::STRAY_LIMIT)),
+            format!(
+                "#define RR_KEEP_FROM 0.15\n#define RR_KEEP_TO 0.3\n#define RR_STRAY_TIMES 6.0\n#define RR_STRAY_FLOOR 0.02\n\
+                 #define RR_STRAY_GRAIN 0.004\n#define RR_STRAY_ROUGH 0.08\n{PACKING}"
+            )
+        );
+    }
+
+    #[test]
     fn rrraw_energy_blends_toward_unit_factor() {
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
@@ -1892,7 +2365,8 @@ pub(super) mod tests {
         );
         assert_ne!(SOURCE, control_source);
         let control = f.pass(ROOT, &helpers, &control_source);
-        let fixture = EnergyTextures::make(&mut f, &[0], &[0x80000000], &[0.5]);
+        // (smooth: a rough surface keeps what the title made of it)
+        let fixture = EnergyTextures::make(&mut f, &[0], &[0x80000000], &[0.1]);
         let params = |force_unit_factor, fallback| Params {
             scales: Constants::Cpu([1.0, 2.0]),
             frame: Constants::Cpu([0.7, if fallback { 0.0 } else { 0.2 }, 2.0]),
@@ -2231,6 +2705,65 @@ void main(uint3 id : SV_DispatchThreadID) {
             wrong.u32_words().into_iter().map(red).collect::<Vec<_>>(),
             [4.0, 0.0, 4.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn rrraw_energy_firefly_clamp_parses_and_compiles() {
+        let parse = |raw| parse_firefly_clamp(raw, 2.0);
+        assert_eq!(parse(None), 2.0);
+        assert_eq!(parse(Some(" ")), 2.0);
+        assert_eq!(parse(Some("default")), 2.0);
+        assert_eq!(parse(Some("Off")), 0.0);
+        assert_eq!(parse(Some("0")), 0.0);
+        assert_eq!(parse(Some("4.0")), 4.0);
+        assert_eq!(parse(Some("0.25")), 0.25);
+        assert_eq!(parse(Some("999.0")), 2.0);
+        assert_eq!(parse(Some("bogus")), 2.0);
+        let text = format!("#define RS \"{ROOT}\"\n{PACKING}\n{SOURCE}");
+        let code = crate::host::compile(&text, s!("main"), s!("cs_5_1"))
+            .expect("energy.rs HLSL with firefly_ceil compiles");
+        assert!(!code.is_empty());
+    }
+
+    /// On the card: a sample up to half the ceiling is stored as it is, a brighter one ends below the
+    /// ceiling and keeps its colour, and off stores every sample as it is.
+    #[test]
+    fn rrraw_energy_firefly_clamp_bounds_bright_samples_and_leaves_the_rest() {
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, PACKING, SOURCE);
+        let mut results = Vec::new();
+        for exponent in [0u32, 3, 10] {
+            let own = (1u32 << exponent) as f32;
+            for ceil in [0.0f32, 2.0, 16.0] {
+                let knee = ceil * 0.5;
+                let expected = if ceil == 0.0 || own <= knee {
+                    own
+                } else {
+                    knee + (own - knee) * knee / own
+                };
+                assert!(ceil == 0.0 || expected < ceil);
+                let fixture = EnergyTextures::make(&mut f, &[exponent], &[0x80000000], &[0.5]);
+                TEST_CLAMP.set(Some(ceil));
+                fixture.dispatch(&mut f, &pass, [0.7, 0.2, 2.0], 0.0);
+                TEST_CLAMP.set(None);
+                let reads = fixture.read(&f);
+                results.push((own, ceil, expected, reads, fixture));
+            }
+        }
+        f.run();
+        for (own, ceil, expected, reads, _alive) in results {
+            for read in &reads {
+                let word = read.u32_words()[0];
+                let unit = 2f32.powi((word >> 27) as i32 - 24);
+                for shift in [0, 9, 18] {
+                    let stored = ((word >> shift) & 0x1ff) as f32 * unit;
+                    assert!(
+                        (stored - expected).abs() <= expected / 256.0,
+                        "{own} under {ceil}: stored {stored}, expected {expected}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

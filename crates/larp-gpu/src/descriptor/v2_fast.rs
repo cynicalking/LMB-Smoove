@@ -92,6 +92,8 @@ pub(crate) struct AtomicSlotPool {
     bits: Box<[AtomicU64]>,
     kept_mask: Box<[AtomicU64]>,
     cursor: CachePaddedCursor,
+    /// Where the last run past half a word ended ([`Self::alloc_long`]).
+    long: CachePaddedCursor,
     free: AtomicU32,
 }
 
@@ -118,6 +120,7 @@ impl AtomicSlotPool {
                 .collect(),
             kept_mask: (0..words).map(|_| AtomicU64::new(0)).collect(),
             cursor: CachePaddedCursor(AtomicU32::new(0)),
+            long: CachePaddedCursor(AtomicU32::new(0)),
             free: AtomicU32::new(total),
         }
     }
@@ -134,6 +137,12 @@ impl AtomicSlotPool {
     pub(crate) fn alloc(&self, n: u32) -> Option<u32> {
         if n == 0 || n > self.total {
             return None;
+        }
+        // Two of these never fit one word. Kept to words, each would waste the rest of its own: tables of 34
+        // slots filled the pool with a third of it still free, and the draws and dispatches past that were
+        // dropped (hair and parts of the world gone for a frame).
+        if n > 32 {
+            return self.alloc_long(n);
         }
         let words = self.bits.len();
         let cursor = self.cursor.0.load(Relaxed) as usize % words;
@@ -154,13 +163,7 @@ impl AtomicSlotPool {
                         }
                     }
                 }
-                64 => {
-                    if bits == 0 && word.compare_exchange(0, u64::MAX, Acquire, Relaxed).is_ok() {
-                        self.claimed(n, w, true);
-                        return Some(w as u32 * 64);
-                    }
-                }
-                _ if n < 64 => {
+                _ => {
                     while let Some(bit) = zero_run(bits, n) {
                         let claimed = bits | (low_bits(n) << bit);
                         match word.compare_exchange_weak(bits, claimed, Acquire, Relaxed) {
@@ -172,15 +175,26 @@ impl AtomicSlotPool {
                         }
                     }
                 }
-                _ => break,
             }
         }
         if n == 1 {
             return None;
         }
-
         // Search from the physical start so a run through the cursor is seen.
-        let mut from = 0;
+        self.claim_run(0, n)
+    }
+
+    /// A run of more than half a word: end to end after the last one, across words. Lists give their runs
+    /// back about in the order they took them, so the free ones stay together ahead of the cursor.
+    fn alloc_long(&self, n: u32) -> Option<u32> {
+        let from = self.long.0.load(Relaxed) % self.total;
+        let start = self.claim_run(from, n).or_else(|| if from == 0 { None } else { self.claim_run(0, n) })?;
+        self.long.0.store(start + n, Relaxed);
+        Some(start)
+    }
+
+    /// The first free run of `n` slots from slot `from` on, claimed.
+    fn claim_run(&self, mut from: u32, n: u32) -> Option<u32> {
         while let Some(start) = self.find_run(from, n) {
             let end = start + n;
             let first = (start / 64) as usize;
@@ -188,14 +202,16 @@ impl AtomicSlotPool {
             let mut w = first;
             while w <= last {
                 let mask = word_mask(w, start, end);
-                let old = self.bits[w].load(Relaxed);
-                if old & mask != 0 || self.bits[w].compare_exchange(old, old | mask, Acquire, Relaxed).is_err() {
+                // Others take and give back the word's other slots meanwhile: only these being taken is a no.
+                let free = |bits: u64| (bits & mask == 0).then_some(bits | mask);
+                if self.bits[w].fetch_update(Acquire, Relaxed, free).is_err() {
                     break;
                 }
                 w += 1;
             }
             if w > last {
-                self.claimed(n, last, self.bits[last].load(Relaxed) == u64::MAX);
+                // (The cursor of the short runs stays where they are.)
+                self.claimed(n, last, false);
                 return Some(start);
             }
             for claimed in first..w {
@@ -468,6 +484,35 @@ mod tests {
         short.mark_kept(2);
         short.clear_kept(2);
         assert_eq!(short.release_with(1, 64, |_| panic!("cleared kept bit")), 64);
+    }
+
+    /// The view heap's own size, and the tables' sizes in a busy street (read from a session of 2026-12-24).
+    #[test]
+    fn tables_past_half_a_word_fill_the_pool_end_to_end() {
+        let total = (1 << 17) - 256;
+        let pool = AtomicSlotPool::new(total);
+        let taken: Vec<u32> = std::iter::from_fn(|| pool.alloc(34)).collect();
+        assert_eq!(taken.len() as u32, total / 34, "one table to a word would give {}", total / 64);
+        for &at in &taken {
+            assert_eq!(pool.release_with(at, 34, |_| panic!("nothing is kept")), 34);
+        }
+        assert_eq!(pool.free(), total);
+
+        // Frame after frame, the oldest given back first, with 120000 of the 130816 slots taken.
+        let sizes = [34, 37, 16, 34, 62, 34, 1, 38, 34, 16, 53, 34, 67, 34, 20, 34, 1, 49, 34, 58];
+        let mut live = std::collections::VecDeque::new();
+        let mut used = 0;
+        for i in 0..60_000usize {
+            let n = sizes[(i * 7 + i / 13) % sizes.len()];
+            while used + n > 120_000 {
+                let (at, k) = live.pop_front().unwrap();
+                assert_eq!(pool.release_with(at, k, |_| panic!("nothing is kept")), k);
+                used -= k;
+            }
+            let at = pool.alloc(n).unwrap_or_else(|| panic!("no room for {n} with {used} taken, turn {i}"));
+            live.push_back((at, n));
+            used += n;
+        }
     }
 
     #[test]

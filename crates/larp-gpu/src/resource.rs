@@ -3974,6 +3974,9 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // After its views: one still read there is not named again. (A
+        // buffer too: its views look the same there.)
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.take_made();
         if self.host.census_placed
             && let Some((host, twin)) = made.as_ref()
@@ -4535,11 +4538,29 @@ pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32;
     let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     d.width = (d.width >> first.min(63)).max(1);
     d.height = (d.height >> first.min(31)).max(1);
+    // A volume's depth halves with each level too (array layers and faces do not). (Beer 0.15.5's.)
+    if d.dimension == TEXTURE_3D && crate::perf_flags::volume_depth_rebase() {
+        d.depth_or_array_size = (u32::from(d.depth_or_array_size) >> first.min(31)).max(1) as u16;
+    }
     d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
     let mut out = [0u32; 14];
     // SAFETY: as above, into 56 bytes.
     unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
     out
+}
+
+#[cfg(test)]
+#[test]
+fn a_volume_from_a_later_level_has_that_levels_depth_and_an_array_all_its_layers() {
+    // Words: the dimension, the width (4), the height, the depth or layers with the levels above them.
+    let of = |dimension, first| {
+        let d = placed_desc_from(&[dimension, 0, 0, 0, 64, 0, 32, 6 << 16 | 16, 28, 1, 0, 0x109, 0, 0], first, 6);
+        (d[4], d[6], d[7] & 0xFFFF, d[7] >> 16)
+    };
+    assert_eq!(of(TEXTURE_3D, 0), (64, 32, 16, 6));
+    assert_eq!(of(TEXTURE_3D, 2), (16, 8, 4, 4));
+    assert_eq!(of(TEXTURE_3D, 5), (2, 1, 1, 1));
+    assert_eq!(of(3, 2), (16, 8, 16, 4));
 }
 
 /// The console layout of plane 0 of a texture with the resource

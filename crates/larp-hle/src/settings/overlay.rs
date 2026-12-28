@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use larp_game::settings::When;
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::{BundleNotice, DisplayInfo, HostError, OverlayHost, SettingId, Settings, ToastKind, When as Takes};
@@ -38,6 +41,61 @@ const LATENCY_TOKENS: [&str; 4] = ["off", "reflex", "reflex_boost", "frame_warp"
 const UPSCALERS: [&str; 6] = ["dlss", "fsr", "xess", "off", "dlss-rr", "dittosr"];
 const DLSS: &str = "dlss";
 const DLSS_RR: &str = "dlss-rr";
+
+static LOCAL_BUBBLE_SCALE: OnceLock<AtomicU32> = OnceLock::new();
+static CSM_LAMBDA: OnceLock<AtomicU32> = OnceLock::new();
+
+fn local_bubble_cell() -> &'static AtomicU32 {
+    LOCAL_BUBBLE_SCALE.get_or_init(|| {
+        let initial = std::env::var("LARP_LOCAL_BUBBLE_SCALE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && (1.0..=6.0).contains(&v))
+            .unwrap_or(0.0);
+        AtomicU32::new(initial.to_bits())
+    })
+}
+
+/// Live local-shadow bubble radius scale (`0.0` = stock, `1.0..=6.0` = active multiplier).
+pub fn local_bubble_scale() -> f32 {
+    f32::from_bits(local_bubble_cell().load(Ordering::Relaxed))
+}
+
+/// Updates the live local-shadow bubble radius scale (`0.0` = stock, `1.0..=6.0`).
+pub fn set_local_bubble_scale(scale: f32) {
+    let clamped = if scale.is_finite() && scale > 1.0 {
+        scale.clamp(1.0, 6.0)
+    } else {
+        0.0
+    };
+    local_bubble_cell().store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+fn csm_lambda_cell() -> &'static AtomicU32 {
+    CSM_LAMBDA.get_or_init(|| {
+        let initial = std::env::var("LARP_CSM_LAMBDA")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && (0.10..=0.99).contains(&v))
+            .unwrap_or(0.0);
+        AtomicU32::new(initial.to_bits())
+    })
+}
+
+/// Live CSM PSSM lambda override (`0.0` = stock, `0.10..=0.99` = active lambda).
+pub fn csm_lambda() -> f32 {
+    f32::from_bits(csm_lambda_cell().load(Ordering::Relaxed))
+}
+
+/// Updates the live CSM PSSM lambda override (`0.0` = stock, `0.10..=0.99`).
+pub fn set_csm_lambda(lambda: f32) {
+    let clamped = if lambda.is_finite() && (0.10..=0.99).contains(&lambda) {
+        lambda
+    } else {
+        0.0
+    };
+    csm_lambda_cell().store(clamped.to_bits(), Ordering::Relaxed);
+}
 const UPSCALER: &str = "upscaler";
 const PAD_CHORD: &str = "overlay_pad_chord";
 const DLSS_PRESET: &str = "dlss_preset";
@@ -46,12 +104,6 @@ const MOTION_BLUR: &str = "motion_blur";
 const MOTION_BLUR_SCALE: &str = "motion_blur_scale";
 const BLUR_STEPS: [&str; 7] = ["off", "0.25", "0.5", "0.75", "1", "1.5", "2"];
 const FIRST_PERSON_FOV_PICKS: [&str; 62] = ["", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120"];
-const HDR_BRIGHTNESS: &str = "hdr_brightness";
-pub(super) const HDR_BRIGHTNESS_STEPS: [&str; 35] = [
-    "0.50", "0.55", "0.60", "0.65", "0.70", "0.75", "0.80", "0.85", "0.90", "0.95", "1.00", "1.05", "1.10", "1.15", "1.20",
-    "1.25", "1.30", "1.35", "1.40", "1.45", "1.50", "1.55", "1.60", "1.65", "1.70", "1.75", "1.80", "1.85", "1.90", "1.95",
-    "2.00", "0.25", "2.50", "3.00", "4.00",
-];
 const SHARPEN_MODES: [&str; 2] = ["nis", "cas"];
 
 fn link(id: SettingId) -> Link {
@@ -85,7 +137,7 @@ fn link(id: SettingId) -> Link {
         SettingId::StreamlineFg => Link::Kept {
             key: "fg_backend",
             var: Some("LARP_FG_BACKEND"),
-            values: &["", "off", "streamline", "ngx", "fsr", "xess", "mvfg"],
+            values: &["", "off", "streamline", "ngx", "fsr", "mvfg"],
             takes: Takes::Start,
         },
         SettingId::Reflex => Link::Latency,
@@ -171,8 +223,32 @@ fn link(id: SettingId) -> Link {
         SettingId::WindowMode => Link::Kept {
             key: "display_mode", var: Some("LARP_DISPLAY_MODE"), values: &["borderless", "fullscreen", "windowed"], takes: Takes::Now,
         },
-        SettingId::HdrBrightness => Link::Kept {
-            key: HDR_BRIGHTNESS, var: Some("LARP_HDR_BRIGHTNESS"), values: &HDR_BRIGHTNESS_STEPS, takes: Takes::Now,
+        SettingId::RrFireflyClamp => Link::Kept {
+            key: "rr_firefly_clamp",
+            var: None,
+            values: &[
+                "Off", "32.0", "16.0", "12.0", "8.0", "6.0", "4.0", "3.0", "2.0", "1.5", "1.0",
+                "0.75", "0.50", "0.35", "0.25", "0.15",
+            ],
+            takes: Takes::Now,
+        },
+        SettingId::LocalBubbleScale => Link::Kept {
+            key: "local_bubble_scale",
+            var: None,
+            values: &[
+                "Off", "1.25", "1.50", "1.75", "2.00", "2.25", "2.50", "2.75", "3.00", "3.50",
+                "4.00", "4.50", "5.00", "5.50", "6.00",
+            ],
+            takes: Takes::Now,
+        },
+        SettingId::CsmLambda => Link::Kept {
+            key: "csm_lambda",
+            var: None,
+            values: &[
+                "Stock", "0.95", "0.90", "0.86", "0.82", "0.78", "0.74", "0.70", "0.65", "0.60",
+                "0.55", "0.50",
+            ],
+            takes: Takes::Now,
         },
         SettingId::SharpenMode => Link::Kept {
             key: "sharpen_mode", var: Some("LARP_SHARPEN_MODE"), values: &SHARPEN_MODES, takes: Takes::Now,
@@ -213,7 +289,7 @@ fn link(id: SettingId) -> Link {
         SettingId::StreamBudget => Link::Start { key: "stream_budget", picks: &["", "2000", "3000", "4000", "5000", "6000"] },
         SettingId::MotionBlurLimit => Link::Opt { key: "motion_blur_limit", picks: &["4", "8", "12", "16", "24", "32"] },
         SettingId::SyncInterval => Link::Opt { key: "sync_interval", picks: &["", "1", "2", "3", "4"] },
-        SettingId::HdrTonemap => Link::Opt { key: "hdr_tonemap", picks: &["game", "off", "renodrt", "renodx", "psychov", "aces", "dice", "reinhard"] },
+        SettingId::HdrTonemap => Link::Opt { key: "hdr_tonemap", picks: &["off", "vanilla", "vanilla_plus", "photopic_drt", "psychov", "sdr"] },
         SettingId::MfgUnlocker => Link::Start { key: "mfg_unlocker", picks: &["auto", "0"] },
         SettingId::ViewDistance
         | SettingId::SoftShadows
@@ -332,26 +408,25 @@ fn link(id: SettingId) -> Link {
         | SettingId::VramLimit
         | SettingId::NvapiCvv
         | SettingId::Language
+        | SettingId::HdrUiNits
+        | SettingId::HdrGamut
         | SettingId::HdrExposure
         | SettingId::HdrHighlights
         | SettingId::HdrShadows
         | SettingId::HdrContrast
         | SettingId::HdrSaturation
-        | SettingId::HdrHighlightSaturation
         | SettingId::HdrBlowout
-        | SettingId::HdrBlackFloor
+        | SettingId::HdrFlare
+        | SettingId::HdrSceneGrading
+        | SettingId::HdrScotopicShift
+        | SettingId::HdrShadowContrast
+        | SettingId::HdrHighlightContrast
+        | SettingId::HdrDetailContrast
+        | SettingId::HdrBloom
+        | SettingId::HdrLensFlares
+        | SettingId::HdrDynamicGradient
         | SettingId::HdrVignette
-        | SettingId::HdrDither
-        | SettingId::HdrHueCorrection
-        | SettingId::HdrGradeStrength
-        | SettingId::HdrWhiteClip
-        | SettingId::HdrGammaCorrection
-        | SettingId::HdrHueProcessor
-        | SettingId::HdrPerChannel
-        | SettingId::HdrBlowoutRestoration
-        | SettingId::HdrSaturationCorrection
-        | SettingId::HdrGradeHueCorrection
-        | SettingId::HdrRenodxUpgrade => Link::Opt {
+        | SettingId::HdrFilmGrain => Link::Opt {
             key: id.game_key().expect("game setting key"),
             picks: id.spec().options,
         },
@@ -359,6 +434,57 @@ fn link(id: SettingId) -> Link {
             key: MOTION_BLUR_SCALE,
             picks: &["0.25", "0.5", "0.75", "1", "1.5", "2"],
         },
+    }
+}
+
+/// Raw engine fields nothing in the title reads while it runs (traced by Fidelity): a change shows
+/// nothing, now or at the next start.
+const RAW_UNREAD: [&str; 13] = [
+    "async_compute_enabled",
+    "desired_fps",
+    "graphics_quality_preset",
+    "grass_lod",
+    "map_msaa",
+    "ped_max_texture_quality",
+    "pom_quality",
+    "shadow_long_shadows",
+    "sharpen_intensity",
+    "ssro_sample_count",
+    "texture_quality",
+    "transfer_queues_enabled",
+    "water_reflection_ssr",
+];
+
+/// Raw engine fields the title sizes its memory by when it starts: the ray-tracing structures' pool,
+/// the hair's, and the lamps' ray-traced shadows with their scene. They wait for the next start.
+const RAW_SIZED_AT_START: [&str; 3] = ["bvh_quality", "hair_gpu_memory_budget", "rt_local_shadows"];
+
+/// `LARP_LIVE_RAW_SETTINGS=0`: every raw engine field waits for the next start.
+fn raw_live_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !super::env_flag_off(std::env::var("LARP_LIVE_RAW_SETTINGS").ok().as_deref()))
+}
+
+/// The option of a raw engine row that takes effect while the title runs: the title's settings
+/// manager is given the change as one of its own menu's, and a frame reset follows.
+fn raw_live(s: &State, id: SettingId) -> Option<usize> {
+    let key = id.canon().filter(|canon| canon.section == "raw_block")?.key;
+    if RAW_UNREAD.contains(&key) || RAW_SIZED_AT_START.contains(&key) || !raw_live_allowed() {
+        return None;
+    }
+    // Ultra's screen probes keep their spacing at a lower level until the title starts again.
+    if key == "global_illumination_quality" && super::gi_ultra_requested() {
+        return None;
+    }
+    let o = opt(s, key).ok()?;
+    let option = &s.opts[o];
+    (option.env.is_none() && option.def.target.in_block() && !matches!(option.when(s.live), When::Start(_))).then_some(o)
+}
+
+fn raw_takes(s: &State, o: usize) -> Takes {
+    match s.opts[o].when(s.live) {
+        When::Now if larp_gpu::dlss::reset_live() => Takes::Reset,
+        when => takes(when),
     }
 }
 
@@ -561,8 +687,14 @@ fn token_index(canon: &Canon, value: &core::LmbValue) -> Option<usize> {
     canon.tokens.iter().position(|t| t.parse::<f64>().is_ok_and(|stop| (stop - number).abs() < 1e-6))
 }
 
-fn reread_canon(s: &mut State) {
+/// Has `lmb.toml` read again when it is next needed, and the preset it amounts to found again.
+pub(super) fn forget_canon(s: &mut State) {
     s.store.canon_doc = std::cell::OnceCell::new();
+    s.store.canon_preset = std::cell::OnceCell::new();
+}
+
+fn reread_canon(s: &mut State) {
+    forget_canon(s);
     s.store.canon_edits.clear();
 }
 
@@ -633,7 +765,8 @@ fn detect_template(all: &[Template], doc: &LmbDoc) -> u16 {
 }
 
 fn shown_template(s: &State) -> u16 {
-    s.store.template.unwrap_or_else(|| detect_template(templates(s), canon_doc(s)))
+    // (finding it compares the settings with every preset, about 10 ms)
+    s.store.template.unwrap_or_else(|| *s.store.canon_preset.get_or_init(|| detect_template(templates(s), canon_doc(s))))
 }
 
 fn template_edit(s: &State, v: u16) -> Result<PendingLmbEdit, HostError> {
@@ -647,7 +780,7 @@ fn template_edit(s: &State, v: u16) -> Result<PendingLmbEdit, HostError> {
     Ok(PendingLmbEdit::Template { template, profile })
 }
 
-/// The saved templates' names for the sheet's Graphics Preset slots after the five built in.
+/// The saved templates' names for the sheet's Graphics Preset slots after those built in.
 pub(super) fn saved_template_names(s: &State) -> Vec<String> {
     templates(s).iter().skip(BUILTIN_PRESETS.len()).map(|t| t.name.clone()).collect()
 }
@@ -763,9 +896,30 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
                 SettingId::RainFix => super::set_rain_fix_enabled(v == value::ON),
                 SettingId::TouchpadMap => crate::modules::gameinput::set_touchpad_map(v == value::ON),
                 SettingId::PadFirstPerson => crate::modules::gameinput::set_pad_first_person(v as u8),
-                SettingId::Vignette if vignette_live() => larp_gpu::tonemap::set_vignette_off(v == value::OFF),
-                SettingId::HdrBrightness => {
-                    larp_gpu::tonemap::set_brightness(kept.parse().map_err(|_| HostError::Rejected)?);
+                SettingId::Vignette if vignette_live() => larp_gpu::vignette::set_off(v == value::OFF),
+                SettingId::RrFireflyClamp => {
+                    let val = if *kept == "Off" {
+                        0.0
+                    } else {
+                        kept.parse().map_err(|_| HostError::Rejected)?
+                    };
+                    larp_gpu::rrraw::set_firefly_clamp(val);
+                }
+                SettingId::LocalBubbleScale => {
+                    let val = if *kept == "Off" {
+                        0.0
+                    } else {
+                        kept.parse().map_err(|_| HostError::Rejected)?
+                    };
+                    set_local_bubble_scale(val);
+                }
+                SettingId::CsmLambda => {
+                    let val = if *kept == "Stock" {
+                        0.0
+                    } else {
+                        kept.parse().map_err(|_| HostError::Rejected)?
+                    };
+                    set_csm_lambda(val);
                 }
                 SettingId::SharpenMode => {
                     larp_gpu::sharpen::set_mode(sharpen_mode(v).ok_or(HostError::Rejected)?)
@@ -828,8 +982,18 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
                     store::set_cached_value(s, RT_ULTRA, Some("crisp"));
                 }
             }
+            let live = raw_live(s, id).and_then(|o| {
+                let token = *id.canon()?.tokens.get(usize::from(v))?;
+                Some((o, pick_of(s, o, Some(token).filter(|t| !t.is_empty())).ok()?))
+            });
             s.store.canon_edits.insert(id.index(), v);
-            Ok(Takes::Start)
+            let Some((o, pick)) = live else {
+                return Ok(Takes::Start);
+            };
+            let def = s.opts[o].def;
+            s.store.raw_live.insert(def.key, pick.map(|i| def.choices[i].value));
+            store::apply_pick(s, o, pick);
+            Ok(raw_takes(s, o))
         }
         Link::Session => {
             s.store.raw_tweaks = v == value::ON;
@@ -944,6 +1108,32 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
         Link::Session => Some(u16::from(s.store.raw_tweaks)),
         Link::Template => Some(shown_template(s)),
         Link::Kept { key, var, values, .. } => {
+            if id == SettingId::RrFireflyClamp
+                || id == SettingId::LocalBubbleScale
+                || id == SettingId::CsmLambda
+            {
+                let cur = match id {
+                    SettingId::RrFireflyClamp => larp_gpu::rrraw::firefly_clamp(),
+                    SettingId::LocalBubbleScale => local_bubble_scale(),
+                    SettingId::CsmLambda => csm_lambda(),
+                    _ => 0.0,
+                };
+                if cur <= 0.0 {
+                    return Some(0);
+                }
+                let mut best_idx = 1usize;
+                let mut best_err = f32::INFINITY;
+                for (i, &opt) in values.iter().enumerate().skip(1) {
+                    if let Ok(v) = opt.parse::<f32>() {
+                        let err = (v - cur).abs();
+                        if err < best_err {
+                            best_err = err;
+                            best_idx = i;
+                        }
+                    }
+                }
+                return Some(best_idx as u16);
+            }
             if !s.store.edited.contains(key) && let Some(v) = s.store.startup_switches.as_ref().and_then(|boot| boot.choice(id)) {
                 return Some(v);
             }
@@ -968,7 +1158,6 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
                 return Some(inherited_hud(legacy.as_deref()));
             }
             match kept.as_deref() {
-                Some(text) if key == HDR_BRIGHTNESS => brightness_index(text).and_then(index),
                 Some(text) => {
                     let text = if key == "fg_backend" { text.trim() } else { env_alias(key, text.trim()) };
                     kept_index(key, values, text).and_then(index)
@@ -979,13 +1168,6 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
             }
         }
     }
-}
-
-pub(super) fn brightness_index(text: &str) -> Option<usize> {
-    let wanted: f64 = text.trim().parse().ok()?;
-    HDR_BRIGHTNESS_STEPS
-        .iter()
-        .position(|step| step.parse::<f64>().is_ok_and(|step| (step - wanted).abs() < 0.001))
 }
 
 pub(super) fn sharpen_mode(v: u16) -> Option<larp_gpu::sharpen::Mode> {
@@ -1150,7 +1332,7 @@ fn boot_from(s: &State) -> Settings {
 }
 
 pub(super) fn vignette_live() -> bool {
-    larp_gpu::tonemap::vignette_switchable_at_runtime()
+    larp_gpu::vignette::switchable_at_runtime()
 }
 
 fn kept_timing(id: SettingId, takes: Takes) -> Takes {
@@ -1168,7 +1350,8 @@ fn timing(s: &State, id: SettingId) -> Takes {
     match link(id) {
         Link::Kept { takes, .. } => kept_timing(id, takes),
         Link::KbmEnabled | Link::KeyboardDriving | Link::Achievements | Link::Session => Takes::Now,
-        Link::Start { .. } | Link::Canon | Link::Template => id.spec().when,
+        Link::Canon => raw_live(s, id).map_or(id.spec().when, |o| raw_takes(s, o)),
+        Link::Start { .. } | Link::Template => id.spec().when,
         Link::Opt { key, .. } => opt(s, key).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
         Link::Latency if frame_warp_on(s) => Takes::Start,
         Link::Latency => opt(s, REFLEX).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
@@ -1289,6 +1472,30 @@ fn stage_lmb_persist(
     let picks: Vec<usize> = match link(id) {
         Link::Kept { key, values, .. } => {
             let kept = values.get(usize::from(v)).ok_or(HostError::Rejected)?;
+            if id == SettingId::RrFireflyClamp {
+                // Off is written too: without an entry the clamp is on.
+                return Ok(Some(PendingLmbEdit::Canonical {
+                    section: "overrides",
+                    key: "LARP_RR_FIREFLY_CLAMP",
+                    value: Some(core::LmbValue::from(*kept)),
+                }));
+            }
+            if id == SettingId::LocalBubbleScale {
+                // Off is written too: without an entry it is on where the lamps are not ray traced.
+                return Ok(Some(PendingLmbEdit::Canonical {
+                    section: "overrides",
+                    key: "LARP_LOCAL_BUBBLE_SCALE",
+                    value: Some(core::LmbValue::from(*kept)),
+                }));
+            }
+            if id == SettingId::CsmLambda {
+                // Stock is written too: without an entry it is 0.78.
+                return Ok(Some(PendingLmbEdit::Canonical {
+                    section: "overrides",
+                    key: "LARP_CSM_LAMBDA",
+                    value: Some(core::LmbValue::from(*kept)),
+                }));
+            }
             let to = (!kept.is_empty()).then_some(*kept);
             store::set_cached_value(s, key, to);
             return Ok(Some(PendingLmbEdit::MenuValue { key, value: to }));
@@ -1341,6 +1548,17 @@ fn stage_lmb_persist(
 /// The in-game overlay's view of the layer's settings: changes go through
 /// the same paths as the menu and are kept in the same files.
 pub struct OverlaySettings;
+
+/// Every value held now. `reread` takes `lmb.toml` from the disk again.
+pub(super) fn held_now(reread: bool) -> Option<Settings> {
+    let mut guard = state();
+    let s = guard.as_mut()?;
+    if reread {
+        reread_canon(s);
+    }
+    store::read_values_once(s, reread);
+    Some(hinted(boot_from(s)))
+}
 
 impl OverlayHost for OverlaySettings {
     fn apply_live_setting(
@@ -1404,7 +1622,7 @@ impl OverlayHost for OverlaySettings {
                         } else {
                             s.store.template = Some(detected);
                         }
-                        s.store.canon_doc = std::cell::OnceCell::new();
+                        forget_canon(s);
                     }
                     Ok(())
                 }
@@ -1430,7 +1648,7 @@ impl OverlayHost for OverlaySettings {
     fn current_display_info(&self) -> DisplayInfo {
         let (width, height) = super::requested_resolution().unwrap_or((1920, 1080));
         let hdr = larp_gpu::hdr::hdr_active();
-        let peak_nits = larp_gpu::tonemap::explicit_peak_nits()
+        let peak_nits = larp_gpu::renodx::explicit_peak_nits()
             .or_else(|| larp_gpu::hdr::display_info().map(|[_, max, _]| max))
             .map_or(0, |max| max.clamp(0.0, f32::from(u16::MAX)) as u16);
         DisplayInfo {
@@ -1460,10 +1678,7 @@ impl OverlayHost for OverlaySettings {
     }
 
     fn snapshot(&self) -> Option<Settings> {
-        let mut guard = state();
-        let s = guard.as_mut()?;
-        reread_canon(s);
-        Some(hinted(boot_from(s)))
+        held_now(true)
     }
 
     fn saved_preset_names(&self) -> [Option<larp_ingame_ui::line::Line<32>>; larp_ingame_ui::host::SAVED_PRESET_SLOTS] {

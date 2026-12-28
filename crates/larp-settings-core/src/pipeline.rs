@@ -823,9 +823,6 @@ fn legacy_mfg_available(intent: &PipelineIntent, caps: &SystemCaps) -> bool {
 }
 
 fn auto_backend(intent: &PipelineIntent, caps: &SystemCaps) -> FgBackend {
-    if intent.upscaler == Upscaler::Xess && caps.has_xess_fg_dll {
-        return FgBackend::Xess;
-    }
     if intent.upscaler == Upscaler::Dlss {
         if fg_requirements(FgBackend::DlssStreamline, caps).is_none()
             && (caps.native_fg()

@@ -393,7 +393,7 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -411,6 +411,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         if r != 0 {
             return r;
         }
+    }
+    // SAFETY: non-null, checked above; the context is the faulting thread's.
+    if unsafe { crate::script_guard::recover(&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) } {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
@@ -671,6 +675,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(done) = crate::script_guard::counts().filter(crate::script_guard::Counts::any) {
+        line(format!("  {done}"));
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists

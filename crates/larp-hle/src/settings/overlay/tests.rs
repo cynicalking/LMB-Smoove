@@ -78,9 +78,9 @@ fn restored_advanced_rows_use_the_engine_options_and_full_ranges() {
             !Rows::for_tab(spec.home, false).as_slice().contains(&id),
             "{key}"
         );
-        for query in ["hdr", "renodx", "lut", "grade"]
+        for query in ["hdr", "renodx", "tone map"]
             .into_iter()
-            .filter(|_| key.starts_with("hdr_"))
+            .filter(|_| key.starts_with("renodx_"))
         {
             assert!(
                 Rows::search(query, false).as_slice().contains(&id),
@@ -89,11 +89,11 @@ fn restored_advanced_rows_use_the_engine_options_and_full_ranges() {
         }
         count += 1;
     }
-    assert_eq!(count, 27);
+    assert_eq!(count, 26);
 
     let path = scratch("full-hdr-range").join("settings.ini");
     let mut state = fresh(path.clone());
-    let id = SettingId::HdrExposure;
+    let id = SettingId::HdrUiNits;
     let highest = (id.spec().options.len() - 1) as u16;
     assert!(highest > u16::from(u8::MAX));
     assert_eq!(change(&mut state, id, highest), Ok(Takes::Now));
@@ -972,7 +972,7 @@ fn f10_edits_of_preset_settings_make_a_named_preset_custom_and_other_edits_keep_
     use super::{PRESET_SETTINGS, Preset, apply_pending_lmb_edit, shown, should_leave_preset, stage_lmb_persist};
 
     const CUSTOM_LMB: &str = "[meta]\nprofile = \"custom\"\nconsole = \"series-x\"\n\n[display]\nresolution = \"2560x1440\"\nframe_rate = 60\nhdr_peak_nits = 1500\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"quality\"\nfg_backend = \"auto\"\nfg_multiplier = \"off\"\nlatency_mode = \"reflex\"\nrt_ultra = \"max\"\nrt_gi_ultra = true\ndlss_preset = \"k\"\nvignette = false\n\n[controls]\npreset = \"vodka\"\n";
-    const SERIES_X: u16 = 2;
+    const SERIES_X: u16 = 3;
 
     fn launched(name: &str, lmb: &str) -> State {
         let dir = scratch(name);
@@ -1342,6 +1342,87 @@ fn controls_rows_map_every_choice_onto_a_kept_start_value_and_refuse_the_rest() 
 }
 
 #[test]
+fn every_live_raw_row_gives_the_title_the_value_the_file_would() {
+    use larp_settings_core::registry::RAW_BLOCK_REGISTRY;
+
+    if std::env::var_os("LARP_LIVE_RAW_SETTINGS").is_some() || std::env::var_os("LARP_RT_GI_ULTRA").is_some() {
+        return;
+    }
+    let s = fresh(PathBuf::from("no-such-settings.ini"));
+    let held: Vec<&str> = super::RAW_UNREAD.iter().chain(&super::RAW_SIZED_AT_START).copied().collect();
+    for key in &held {
+        assert!(RAW_BLOCK_REGISTRY.iter().any(|raw| raw.key == *key), "{key} is no raw field");
+    }
+    let (mut live, mut waiting) = (0, 0);
+    for id in SettingId::ALL.into_iter().filter(|id| id.is_raw()) {
+        let canon = id.canon().unwrap();
+        let raw = RAW_BLOCK_REGISTRY.iter().find(|raw| raw.key == canon.key).unwrap();
+        let Some(o) = super::raw_live(&s, id) else {
+            // (tessellation: LMB holds it for the next start, or geometry corrupts)
+            let tessellation = super::super::TESSELLATION.contains(&canon.key);
+            assert!(held.contains(&canon.key) || tessellation, "{} waits for a restart for no reason given", canon.key);
+            waiting += 1;
+            assert_eq!(super::timing(&s, id), Takes::Start, "{}", canon.key);
+            continue;
+        };
+        live += 1;
+        assert_ne!(super::timing(&s, id), Takes::Start, "{}", canon.key);
+        let def = s.opts[o].def;
+        assert_eq!(def.key, canon.key);
+        assert!(matches!(def.target, larp_game::settings::Target::Field { at, .. } if at == raw.offset), "{}", canon.key);
+        for token in &canon.tokens[1..] {
+            let pick = super::pick_of(&s, o, Some(token)).unwrap().unwrap_or_else(|| panic!("{} {token}", canon.key));
+            let choice = raw.choices.iter().find(|c| c.text == *token).unwrap();
+            assert_eq!(def.choices[pick].value, choice.value, "{} {token}", canon.key);
+        }
+    }
+    assert_eq!((live, waiting, held.len()), (58, 18, 16));
+
+    let mut start = fresh(PathBuf::from("no-such-settings.ini"));
+    start.live = false;
+    assert!(SettingId::ALL.into_iter().filter(|id| id.is_raw()).all(|id| super::raw_live(&start, id).is_none()));
+}
+
+#[test]
+fn a_live_raw_change_is_queued_for_the_title_and_a_held_one_is_only_saved() {
+    use super::super::lmb_config;
+
+    const CHILD: &str = "LARP_TEST_RAW_LIVE_CHANGE";
+    const NAME: &str = "settings::overlay::tests::a_live_raw_change_is_queued_for_the_title_and_a_held_one_is_only_saved";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1").env_remove("LARP_LIVE_RAW_SETTINGS")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let cfg = scratch("raw-live").join("lmb.toml");
+    std::fs::write(&cfg, "[meta]\nprofile = \"custom\"\n").unwrap();
+    lmb_config::set_active_path(Some(cfg));
+    let mut s = fresh(PathBuf::from("no-such-settings.ini"));
+    let at = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+    let row = |key: &str| SettingId::ALL.into_iter().find(|id| id.canon().is_some_and(|c| c.section == "raw_block" && c.key == key)).unwrap();
+
+    let particles = row("particle_quality");
+    let v = particles.canon().unwrap().tokens.iter().position(|t| *t == "ultra").unwrap() as u16;
+    assert_ne!(apply(&mut s, particles, v), Ok(Takes::Start));
+    let o = at(&s, "particle_quality");
+    let pick = s.opts[o].queued.expect("queued").expect("a choice");
+    assert_eq!(s.opts[o].def.choices[pick].text, "ultra");
+    assert_eq!(s.store.raw_live.get("particle_quality"), Some(&Some(3.0)));
+    assert_ne!(apply(&mut s, particles, 0), Ok(Takes::Start));
+    assert_eq!(s.opts[o].queued, Some(None), "Game default hands the title its own value back");
+    assert_eq!(s.store.raw_live.get("particle_quality"), Some(&None));
+
+    let structures = row("bvh_quality");
+    assert_eq!(apply(&mut s, structures, 1), Ok(Takes::Start));
+    assert_eq!(s.opts[at(&s, "bvh_quality")].queued, None);
+    assert!(!s.store.raw_live.contains_key("bvh_quality"));
+    assert_eq!(super::shown(&s, structures), Some(1), "it is still saved and shown");
+}
+
+#[test]
 fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
     use super::super::lmb_config;
     use larp_ingame_ui::OverlayHost;
@@ -1358,8 +1439,8 @@ fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
         assert!(status.success());
         return;
     }
-    const SERIES_X: u16 = 2;
-    const FIRST_SAVED: u16 = 6;
+    const SERIES_X: u16 = 3;
+    const FIRST_SAVED: u16 = 7;
     let dir = scratch("raw-templates");
     let cfg = dir.join("lmb.toml");
     let original = "[meta]\nprofile = \"custom\"\n\n[graphics]\nupscaler = \"dlss\"\n";

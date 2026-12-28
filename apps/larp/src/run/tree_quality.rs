@@ -1,3 +1,16 @@
+//! `tree_quality`: how far away trees and plants keep their detailed models.
+//!
+//! A tree has up to four models, and the title takes the first whose distance (mesh +0x70, 18, 30 and 45 m for many, 10,
+//! 20 and 30 for plants) times the view's number times a factor is past the camera's: a tree one walks up to springs
+//! into its full model with moving leaves at 10 to 20 m. The title's factor for these is 1 at every setting; what High
+//! and Ultra move is where the flat far tree takes over, and there trees vanished ([`HANDOFF`], kept at 1).
+//!
+//! Here the factor is the setting's: twice as far at High, four times at Ultra (`LARP_TREE_DETAIL`, `1.5` .. `8`;
+//! `0`: one and a half and twice, for the trees of [`tree_keys::TREES`] alone, as LMB has it). It is for all that stand
+//! in the title's table of trees and plants with a full model, 801 kinds where the list has 403. The last model keeps
+//! its room, and a pass that has not the models for a factor gets the next smaller one.
+
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "tree_keys.rs"]
@@ -32,9 +45,43 @@ unsafe fn field<T: Copy>(p: Ptr, offset: usize) -> T {
     unsafe { p.add(offset).cast::<T>().read_unaligned() }
 }
 
+/// The factors there are, the largest first.
+const STEPS: [f32; 6] = [8.0, 6.0, 4.0, 3.0, 2.0, 1.5];
+const ULTRA: f32 = 4.0;
+
+/// Ultra's factor by `LARP_TREE_DETAIL`, High's being half of it and 1.5 at least; `None`: LMB's own two and its list.
+fn asked(value: Option<&str>) -> Option<f32> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => None,
+        Some(v) => Some(v.parse().ok().filter(|n: &f32| n.is_finite() && *n > 0.0).unwrap_or(ULTRA).clamp(1.5, 8.0)),
+        None => Some(ULTRA),
+    }
+}
+
+fn ours() -> Option<f32> {
+    static OURS: OnceLock<Option<f32>> = OnceLock::new();
+    *OURS.get_or_init(|| asked(std::env::var("LARP_TREE_DETAIL").ok().as_deref()))
+}
+
+/// The factor for the title's number of the setting (1.5 at High, 2 at Ultra, 1 below).
+#[inline]
+fn requested(title: f32, ours: Option<f32>) -> f32 {
+    match ours {
+        Some(ultra) if title == 2.0 => ultra,
+        Some(ultra) if title == 1.5 => (ultra * 0.5).max(1.5),
+        None if title == 1.5 || title == 2.0 => title,
+        _ => 1.0,
+    }
+}
+
+/// The factors to try for `k`: itself, then the smaller ones of [`STEPS`].
+fn down_from(k: f32) -> impl Iterator<Item = f32> {
+    std::iter::once(k).chain(STEPS.into_iter().filter(move |&s| s < k)).filter(|&s| s > 1.0)
+}
+
 #[inline]
 fn best_fit(d: &[f32; 4], last: usize, requested: f32) -> f32 {
-    if !(1..=3).contains(&last) || (requested != 1.5 && requested != 2.0) {
+    if !(1..=3).contains(&last) || !(requested > 1.0 && requested <= STEPS[0]) {
         return 1.0;
     }
     let mut prev = 0.0;
@@ -44,13 +91,7 @@ fn best_fit(d: &[f32; 4], last: usize, requested: f32) -> f32 {
         }
         prev = at;
     }
-    if requested == 2.0 && d[last - 1] * 2.0 < d[last] {
-        2.0
-    } else if d[last - 1] * 1.5 < d[last] {
-        1.5
-    } else {
-        1.0
-    }
+    down_from(requested).find(|k| d[last - 1] * k < d[last]).unwrap_or(1.0)
 }
 
 #[inline]
@@ -59,8 +100,9 @@ unsafe fn factor(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> f32 {
         return 1.0;
     }
     unsafe {
-        let k = ((base + CURRENT) as *const f32).read_volatile();
-        if (k != 1.5 && k != 2.0) || field::<Ptr>(obj, 8) != mesh || u32::from(field::<u8>(obj, 0x127) & 3) != last
+        let ours = ours();
+        let k = requested(((base + CURRENT) as *const f32).read_volatile(), ours);
+        if k <= 1.0 || field::<Ptr>(obj, 8) != mesh || u32::from(field::<u8>(obj, 0x127) & 3) != last
         {
             return 1.0;
         }
@@ -88,7 +130,7 @@ unsafe fn factor(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> f32 {
         if field::<u32>(row, 0) != handle
             || field::<u8>(row, 0x24) == 0
             || field::<u16>(row, 0x2a) != id as u16
-            || tree_keys::TREES.binary_search(&field::<u64>(row, 0x10)).is_err()
+            || ours.is_none() && tree_keys::TREES.binary_search(&field::<u64>(row, 0x10)).is_err()
         {
             return 1.0;
         }
@@ -146,14 +188,8 @@ unsafe extern "win64" fn bounds(obj: Ptr, entity: Ptr, pass: Ptr, scale: f32, ma
         let last = u32::from(field::<u8>(obj, 0x127) & 3);
         if last != 0 && scale.is_finite() && scale > 0.0 {
             let k = factor(base, obj, field(obj, 8), last);
-            if k == 2.0 && (scale * 2.0).is_finite() {
-                original(obj, entity, pass, scale * 2.0, mask);
-                if mask.read_unaligned() & 31 != 0 {
-                    return;
-                }
-            }
-            if k >= 1.5 && (scale * 1.5).is_finite() {
-                original(obj, entity, pass, scale * 1.5, mask);
+            for k in down_from(k).filter(|k| (scale * k).is_finite()) {
+                original(obj, entity, pass, scale * k, mask);
                 if mask.read_unaligned() & 31 != 0 {
                     return;
                 }
@@ -299,6 +335,8 @@ unsafe fn install_at(base: usize) -> anyhow::Result<bool> {
         }
     }
     BASE.store(base, Ordering::Release);
+    let ours = ours();
+    tracing::info!(high = requested(1.5, ours), ultra = requested(2.0, ours), listed_only = ours.is_none(), "trees: detailed models of trees and plants reach this many times as far (LARP_TREE_DETAIL)");
     Ok(true)
 }
 
@@ -341,6 +379,38 @@ mod tests {
     }
 
     #[test]
+    fn ultra_is_four_times_and_never_past_the_last_model() {
+        let royal = [18.0, 30.0, 45.0, 9998.0];
+        assert_eq!((best_fit(&royal, 3, 2.0), best_fit(&royal, 3, 4.0), best_fit(&royal, 3, 8.0)), (2.0, 4.0, 8.0));
+        // Room for three times, for twice, for none.
+        assert_eq!(best_fit(&[18.0, 30.0, 45.0, 150.0], 3, 4.0), 3.0);
+        assert_eq!(best_fit(&[18.0, 30.0, 45.0, 100.0], 3, 4.0), 2.0);
+        assert_eq!(best_fit(&[18.0, 30.0, 45.0, 60.0], 3, 4.0), 1.0);
+        assert_eq!(down_from(4.0).collect::<Vec<_>>(), [4.0, 3.0, 2.0, 1.5]);
+        assert_eq!(down_from(2.5).collect::<Vec<_>>(), [2.5, 2.0, 1.5]);
+        assert_eq!(down_from(1.0).count(), 0);
+    }
+
+    #[test]
+    fn the_setting_moves_the_models_at_high_and_ultra_alone() {
+        for title in [0.0, 1.0, 1.25, f32::NAN] {
+            assert_eq!((requested(title, Some(4.0)), requested(title, None)), (1.0, 1.0), "{title}");
+        }
+        assert_eq!((requested(1.5, Some(4.0)), requested(2.0, Some(4.0))), (2.0, 4.0));
+        assert_eq!((requested(1.5, Some(2.0)), requested(2.0, Some(2.0))), (1.5, 2.0));
+        assert_eq!((requested(1.5, None), requested(2.0, None)), (1.5, 2.0));
+    }
+
+    #[test]
+    fn four_times_unless_a_number_or_off_is_asked_for() {
+        assert_eq!((asked(None), asked(Some("on"))), (Some(4.0), Some(4.0)));
+        assert_eq!((asked(Some(" 3 ")), asked(Some("1")), asked(Some("20"))), (Some(3.0), Some(1.5), Some(8.0)));
+        for off in ["0", "off", "False", "no"] {
+            assert_eq!(asked(Some(off)), None, "{off}");
+        }
+    }
+
+    #[test]
     fn invalid_inputs_keep_stock() {
         let royal = [18.0, 30.0, 45.0, 9998.0];
         assert_eq!(best_fit(&royal, 0, 2.0), 1.0);
@@ -348,7 +418,7 @@ mod tests {
         assert_eq!(best_fit(&royal, 3, f32::NAN), 1.0);
         assert_eq!(best_fit(&[0.0, 15.0, 30.0, 9998.0], 3, 2.0), 1.0);
         assert_eq!(best_fit(&royal, 3, 1.0), 1.0);
-        assert_eq!(best_fit(&royal, 3, 3.0), 1.0);
+        assert_eq!(best_fit(&royal, 3, 9.0), 1.0);
         assert_eq!(best_fit(&[18.0, 18.0, 45.0, 9998.0], 3, 2.0), 1.0);
         assert_eq!(best_fit(&[18.0, 30.0, 25.0, 9998.0], 3, 2.0), 1.0);
     }

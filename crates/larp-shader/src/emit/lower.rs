@@ -24,10 +24,15 @@ use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+// BEGIN window shader scope
+#[path = "window_rooms.rs"]
+pub(super) mod window_rooms;
+// END window shader scope
 /// The banks of exchange dwords and the exchanges made together, a child module likewise.
 #[path = "exchanges.rs"]
 mod exchanges;
 mod rr_raw;
+mod footage;
 use super::meshexact::MeshExact;
 
 fn water_ray_accepted(s: &mut Shader, c: usize, id: V) -> V {
@@ -374,12 +379,14 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         super::gfx_static_sampler_root_enabled()
     };
     let mut foreseen = std::collections::VecDeque::new();
-    let hdr_sites = super::hdr_join::sites(parts.p, super::by_hash::current_hash());
+    let composite = super::composite::sites(parts.p, super::by_hash::current_hash());
+    let footage = super::footage::sites(parts.p, super::by_hash::current_hash());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         let mut attempt = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
-        attempt.hdr_sites = hdr_sites;
+        attempt.composite = composite;
+        attempt.footage = footage;
         attempt.s.title_samplers = title_samplers;
         let stop = attempt.run();
         if let Some(due) = foreseen.pop_front() {
@@ -899,6 +906,9 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
+    // BEGIN window shader scope
+    window_gains: Option<(usize, [V; 3])>,
+    // END window shader scope
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
@@ -1070,8 +1080,11 @@ struct Lower<'a> {
     /// `by_hash::SNAPSHOT_LANE_READS`: the lane reads served from snapshots ([`snapshot_reads`])
     /// and the first of their LDS dwords (64 per value).
     snap: (Snapshots, u32),
-    /// `by_hash::SHADOW_ATLAS_LAYOUT`: rewrite shadow-atlas packing/unpacking to `value << 2 | class`.
+    /// `by_hash::SHADOW_ATLAS_LAYOUT`: rewrite shadow-atlas packing/unpacking to `value << 2 | class`,
+    /// the value linear.
     shadow_atlas: bool,
+    /// With `shadow_atlas`: where the atlas's square roots and squares go ([`atlas_roots`]).
+    atlas_roots: AtlasRoots,
     /// `by_hash::SUBMERGED_VOLUME_COLUMNS`: partition 3D volume stores across owned XY columns.
     submerged_volume_columns: bool,
     /// Entry-block `pixelUV` IR values `(x, y)` captured for `submerged_volume_columns`.
@@ -1130,7 +1143,10 @@ struct Lower<'a> {
     /// the scalars make ([`Self::get`]).
     free_on: bool,
     capture: Option<Vec<V>>,
-    hdr_sites: super::hdr_join::Sites,
+    composite: super::composite::Sites,
+    footage: Option<super::footage::Footage>,
+    /// Whether the footage is blended for the RenoDX mod's tone mappers, once the program has read its mode.
+    footage_on: Option<V>,
     /// The joins of `free` values, filled like the other joins: (phi, IR block, phi index).
     free_phis: Vec<(V, usize, usize)>,
     /// Lane masks (low dwords) written by a compare of `scalars.compares` lowered that way:
@@ -3259,6 +3275,93 @@ pub(super) fn guarded_lds_fences(
         }
     }
     fences
+}
+
+/// The places by `(ir_block, inst_index)` where a shadow-atlas program (`shadow_atlas`) makes the
+/// square root it stores, and where it squares what it read. The lighting reads the atlas's byte
+/// as a plain visibility, so the atlas keeps `v`, not `sqrt(v)` (from Fidelity).
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct AtlasRoots {
+    /// `v_sqrt_f32 s, v` read by nothing but `v_fma_f32 x, 63.0, s, 0.5`: gives `v`.
+    pub(super) roots: HashSet<(usize, usize)>,
+    /// `v_mul[_legacy]_f32 z, y, y` of `y = (byte & 63) / 63`, `y` read by no other instruction: gives
+    /// `y`. `y` itself stays, so the joins past the lanes' block that carry it, unread, do not matter.
+    pub(super) squares: HashSet<(usize, usize)>,
+}
+
+pub(super) fn atlas_roots(p: &Program) -> AtlasRoots {
+    let defs = value_defs(p);
+    let mut uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::default();
+    let mut joined: HashSet<Value> = HashSet::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        joined.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.reads {
+                let at = uses.entry(v).or_default();
+                if at.last() != Some(&(b, i)) {
+                    at.push((b, i));
+                }
+            }
+        }
+    }
+    let inst = |(b, i): (usize, usize)| &p.blocks[b].insts[i];
+    fn plain(inst: &Inst) -> Option<&crate::gfx10::Valu> {
+        match &inst.fields {
+            Fields::Valu(v)
+                if v.dpp.is_none() && v.sdwa.is_none() && v.abs == 0 && v.neg == 0 && !v.clamp && v.omod == 0 =>
+            {
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+    let vgpr = |inst: &Inst, o: Option<&Operand>| match o {
+        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+        _ => None,
+    };
+    let literal = |o: Option<&Operand>, k: u32| match o {
+        Some(&Operand::Literal(bits)) => bits == k,
+        Some(&Operand::Const(c)) => crate::resource::inline(c) == Some(k),
+        _ => false,
+    };
+    let of = |v: Option<Value>, name: &str| {
+        v.and_then(|v| defs.get(&v)).copied().filter(|&at| inst(at).name() == name)
+    };
+    let read_once = |v: Value| uses.get(&v).is_some_and(|u| u.len() == 1);
+    let mut found = AtlasRoots::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, cur) in block.insts.iter().enumerate() {
+            let Some(v) = plain(cur) else { continue };
+            match cur.name() {
+                "v_fma_f32" if literal(v.src.first(), 63.0f32.to_bits()) && literal(v.src.get(2), 0.5f32.to_bits()) => {
+                    let s = vgpr(cur, v.src.get(1));
+                    if let Some(at) = of(s, "v_sqrt_f32")
+                        && plain(inst(at)).is_some()
+                        && s.is_some_and(|s| read_once(s) && !joined.contains(&s))
+                    {
+                        found.roots.insert(at);
+                    }
+                }
+                "v_mul_legacy_f32" | "v_mul_f32" => {
+                    let y = vgpr(cur, v.src.first());
+                    if y.is_none() || y != vgpr(cur, v.src.get(1)) || !y.is_some_and(read_once) {
+                        continue;
+                    }
+                    let Some(scale) = of(y, "v_mul_legacy_f32").map(&inst) else { continue };
+                    let Some(sv) = plain(scale).filter(|sv| literal(sv.src.first(), 0x3c82_0821)) else { continue };
+                    let Some(float) = of(vgpr(scale, sv.src.get(1)), "v_cvt_f32_ubyte0").map(&inst) else { continue };
+                    let Some(byte) = plain(float).and_then(|fv| of(vgpr(float, fv.src.first()), "v_and_b32")) else {
+                        continue;
+                    };
+                    if plain(inst(byte)).is_some_and(|bv| literal(bv.src.first(), 63)) {
+                        found.squares.insert((b, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 fn value_defs(p: &Program) -> HashMap<Value, (usize, usize)> {
@@ -6332,6 +6435,9 @@ impl<'a> Lower<'a> {
             floats: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            // BEGIN window shader scope
+            window_gains: None,
+            // END window shader scope
             bools: HashMap::default(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: FxHashMap::default(),
@@ -6414,6 +6520,11 @@ impl<'a> Lower<'a> {
             xclosing: false,
             snap,
             shadow_atlas: super::by_hash::current_lowering().shadow_atlas,
+            atlas_roots: if super::by_hash::current_lowering().shadow_atlas {
+                atlas_roots(p)
+            } else {
+                AtlasRoots::default()
+            },
             submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
@@ -6450,7 +6561,9 @@ impl<'a> Lower<'a> {
             free: FxHashMap::default(),
             free_on: false,
             capture: None,
-            hdr_sites: super::hdr_join::Sites::default(),
+            composite: super::composite::Sites::default(),
+            footage: None,
+            footage_on: None,
             free_phis: Vec::new(),
             free_bits: HashSet::default(),
             sections: HashMap::default(),
@@ -7110,9 +7223,10 @@ impl<'a> Lower<'a> {
                     self.close_span();
                     self.meeting_barrier();
                 }
+                self.footage_before(b, i).map_err(|w| unsupported(p.blocks[b].insts[i].machine.offset, w))?;
                 self.inst(b, i)?;
-                self.hdr_blit(b, i);
-                self.hdr_vignette(b, i);
+                self.vignette_switch(b, i);
+                self.footage_after(b, i).map_err(|w| unsupported(p.blocks[b].insts[i].machine.offset, w))?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -10643,6 +10757,28 @@ impl<'a> Lower<'a> {
         if v.clamp {
             f = self.unary(7, f);
         }
+        // BEGIN window shader scope
+        // CS_DistanceWindowEmissivesCulling partitions window volumes using
+        // four depth-pyramid samples. In the distance that test can drop an
+        // entire visible facade. Use the far plane for finite depths on both
+        // paths, including the complementary list, so the two stay disjoint.
+        // Leave the frustum, clip positions and raster depth test intact.
+        if matches!(inst.machine.offset, 0xd00 | 0xe74)
+            && super::by_hash::current_hash() == window_rooms::WINDOW_CULL
+        {
+            let zero = self.s.m.f32(0.0f32.to_bits());
+            f = self.s.m.bin(self.cur, Bin::Mul, f, zero);
+        }
+        // A cheap offset filter before checking the exact window program hashes.
+        if matches!(inst.machine.offset,
+            0x3b64 | 0x3b50 | 0x3b94 |
+            0x48bc | 0x486c | 0x48cc | 0x5874 | 0x5848 | 0x58ac |
+            0x6f0 | 0x6f4 | 0x6f8 | 0x718 | 0x71c | 0x720
+        ) {
+            f = self.window_emission(f, inst.machine.offset)?;
+        }
+        // END window shader scope
+
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
@@ -16265,7 +16401,10 @@ impl<'a> Lower<'a> {
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
                 let (a, mut bb) = (f(self, 0)?, f(self, 1)?);
-                if self.hdr_sites.finite_adds.is_some_and(|adds| adds.contains(&self.cur_site)) {
+                if self.atlas_roots.squares.contains(&(self.cur_ir, self.cur_inst)) {
+                    return float(self, a);
+                }
+                if self.composite.finite_adds.is_some_and(|adds| adds.contains(&self.cur_site)) {
                     let finite = self.s.op(c, "isSpecialFloat.f32", Attr::ReadNone, self.s.t.i1, 10, &[bb]);
                     let zero = self.s.m.f32(0);
                     bb = self.s.m.select(c, finite, bb, zero);
@@ -16539,6 +16678,9 @@ impl<'a> Lower<'a> {
             | "v_trunc_f32" | "v_floor_f32" | "v_ceil_f32" | "v_rndne_f32" | "v_sin_f32"
             | "v_cos_f32" => {
                 let a = f(self, 0)?;
+                if self.atlas_roots.roots.contains(&(self.cur_ir, self.cur_inst)) {
+                    return float(self, a);
+                }
                 let op = match name {
                     "v_rsq_f32" => 25,
                     "v_sqrt_f32" => 24,
@@ -19479,7 +19621,6 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
-        let mut join_sampler = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -19501,7 +19642,6 @@ impl<'a> Lower<'a> {
                 None => vec![self.handle(site, ss, true, sprops)?],
             };
             let sh = shs[0];
-            join_sampler = (shs.len() == 1).then_some(sh);
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
             // signed (programmable offsets: gathers only).
             let offset_word = name.ends_with("_o");
@@ -20062,13 +20202,10 @@ impl<'a> Lower<'a> {
                 })
                 .collect();
         }
-        if self.hdr_sites.bloom == Some(site) && !*d16 && !int_load {
+        if self.composite.bloom == Some(site) && !*d16 && !int_load {
             for x in xs.iter_mut().take(3) {
                 *x = self.finite_bloom(*x);
             }
-        }
-        if let Some(at) = self.hdr_sites.lut.filter(|at| at.sample == site) {
-            xs = self.hdr_join(&at, h, join_sampler, &xs)?;
         }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
@@ -20076,141 +20213,32 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The composite's HDR flag as its own instruction (block, place) loads it, made where the
-    /// join needs it: a dword, not 0 where the title outputs HDR.
-    fn hdr_flag(&mut self, (fb, fi): (usize, usize)) -> Result<V, Why> {
-        let x = self.x;
-        let flag_inst = &x.p.blocks[fb].insts[fi];
-        let before = self.capture.replace(Vec::new());
-        let loaded = self.smem_lowered(flag_inst, (fb, fi));
-        let taken = std::mem::replace(&mut self.capture, before).unwrap_or_default();
-        loaded?;
-        match taken[..] {
-            [flag] => Ok(flag),
-            _ => Err("the HDR join: the composite's HDR flag is not one dword"),
-        }
-    }
-
-    fn hdr_vignette(&mut self, b: usize, i: usize) {
-        let Some(reg) = self.hdr_sites.masks.iter().flatten()
+    /// The vignette's switch (`larp-gpu` `vignette`): a mask of the composite times the layer's strength,
+    /// where the layer says so.
+    fn vignette_switch(&mut self, b: usize, i: usize) {
+        let Some(reg) = self.composite.masks.iter().flatten()
             .find_map(|&(sb, si, reg)| ((sb, si) == (b, i)).then_some(reg))
         else { return };
         let Some(new) = self.x.p.blocks[b].insts[i].write(Reg::V(reg)) else { return };
-        let Ok(strength) = self.float_of(new) else { return };
-        let guest_hdr = self.hdr_sites.hdr_flag.and_then(|flag| self.hdr_flag(flag).ok());
+        let Ok(mask) = self.float_of(new) else { return };
         let c = self.cur;
         let h = self.s.layer_constants_handle();
         let row = self.s.m.i32(3);
-        let ret = self.s.t.cbuf_ret;
-        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, row]);
-        let setting = self.s.m.extract(c, r, 2);
-        let setting = self.as_float(setting);
-        let f32t = self.s.t.f32;
-        let setting = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 7, &[setting]);
-        let flags = self.s.m.extract(c, r, 3);
-        let flags = self.as_float(flags);
-        let half = self.s.m.f32(0.5f32.to_bits());
-        let on = self.s.m.cmp(c, pred::OGT, flags, half);
-        let zero = self.s.m.i32(0);
-        let on = if let Some(flag) = guest_hdr {
-            let hdr = self.s.m.cmp(c, pred::NE, flag, zero);
-            self.s.m.bin(c, Bin::And, on, hdr)
-        } else {
-            self.s.m.bool(false)
-        };
+        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
+        let strength = self.s.m.extract(c, r, 2);
+        let strength = self.as_float(strength);
+        let strength = self.s.op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 7, &[strength]);
         let row = self.s.m.i32(6);
-        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, row]);
-        let override_field = self.s.m.extract(c, r, 1);
-        let override_field = self.as_float(override_field);
-        let force = self.s.m.cmp(c, pred::OGT, override_field, half);
-        let on = self.s.m.bin(c, Bin::Or, force, on);
-        let scaled = self.s.m.bin(c, Bin::Mul, strength, setting);
-        let passed = self.s.m.select(c, on, scaled, strength);
+        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
+        let on = self.s.m.extract(c, r, 1);
+        let on = self.as_float(on);
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let on = self.s.m.cmp(c, pred::OGT, on, half);
+        let scaled = self.s.m.bin(c, Bin::Mul, mask, strength);
+        let passed = self.s.m.select(c, on, scaled, mask);
         let dword = self.as_int(passed);
         self.vals.insert(new, Val::I32(dword));
         self.floats.insert(new, passed);
-    }
-
-    fn hdr_blit(&mut self, b: usize, i: usize) {
-        let Some(site) = self.hdr_sites.blit.filter(|site| site.shoulder == (b, i)) else { return };
-        let (reg, mode) = (site.reg, site.mode);
-        let hash = super::by_hash::current_hash();
-        let x = self.x;
-        let Some(new) = x.p.blocks[b].insts[i].write(Reg::V(reg)) else { return };
-        let (Ok(factor), Ok(mode)) = (self.i32_of(new), self.i32_of(mode)) else {
-            eprintln!("HDR-JOIN {hash:016x}: not joined: the shoulder's factor or the transfer mode has no value");
-            return;
-        };
-        let c = self.cur;
-        let h = self.s.layer_constants_handle();
-        let half = self.s.m.f32(0.5f32.to_bits());
-        let above = |me: &mut Self, row: u32, column: u32| {
-            let r = me.s.m.i32(row);
-            let ret = me.s.t.cbuf_ret;
-            let v = me.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, r]);
-            let v = me.s.m.extract(c, v, column);
-            let v = me.as_float(v);
-            me.s.m.cmp(c, pred::OGT, v, half)
-        };
-        // (row 0 .x the tone mapper, row 3 .w the flags: larp-gpu `tonemap::Field`)
-        let mapper = above(self, 0, 0);
-        let flags = above(self, 3, 3);
-        let one = self.s.m.i32(1);
-        let hdr = self.s.m.cmp(c, 34, mode, one);
-        let on = self.s.m.bin(c, Bin::And, mapper, flags);
-        let on = self.s.m.bin(c, Bin::And, on, hdr);
-        let unit = self.s.m.i32(1.0f32.to_bits());
-        let passed = self.s.m.select(c, on, unit, factor);
-        self.vals.insert(new, Val::I32(passed));
-        self.floats.remove(&new);
-        eprintln!("HDR-JOIN {hash:016x}: the shoulder passed over at {:#x}", x.p.blocks[b].insts[i].machine.offset);
-    }
-
-    /// [`super::hdr_join`]: emits our function after the LUT's sample (its result `lut`, as
-    /// dwords) and gives the dwords the composite goes on with.
-    fn hdr_join(&mut self, at: &super::hdr_join::Site, texture: V, sampler: Option<V>, lut: &[V]) -> Result<Vec<V>, Why> {
-        let joined = self.try_hdr_join(at, texture, sampler, lut);
-        Ok(super::join::or_lut(joined, lut, super::by_hash::current_hash()))
-    }
-
-    fn try_hdr_join(&mut self, at: &super::hdr_join::Site, texture: V, sampler: Option<V>, lut: &[V]) -> Result<Vec<V>, String> {
-        let sampler = sampler.ok_or("the HDR join: the LUT is sampled with a sampler a branch chooses")?;
-        if lut.len() != 3 {
-            return Err("the grading LUT does not have three channels".into());
-        }
-        let floats = |me: &mut Self, vs: &[Value]| vs.iter().map(|&v| me.float_of(v)).collect::<Result<Vec<V>, Why>>();
-        let lut_f: Vec<V> = lut.iter().map(|&x| self.as_float(x)).collect();
-        let ungraded = floats(self, &at.ungraded)?;
-        let grade_log = floats(self, &at.grade_log)?;
-        let scale = floats(self, &[at.lut_scale, at.lut_offset])?;
-        let flag = self.hdr_flag(at.hdr_flag.ok_or("missing HDR flag")?)?;
-        // The pixel's position (the marker of the calibration shots' two frames, tone map
-        // types 10 and 11): the program's own SV_Position.
-        let position = match self.s.inputs.iter().position(|e| e.kind == 3) {
-            Some(id) => {
-                let mut xy = Vec::new();
-                for col in 0..2 {
-                    xy.push(match self.load_any_input(id, col) {
-                        Val::I32(v) | Val::Bit(v) => {
-                            if self.s.m.type_of(v) == self.s.t.f32 { v } else { self.as_float(v) }
-                        }
-                        Val::Missing(why) => return Err(why.into()),
-                    });
-                }
-                xy
-            }
-            None => return Err("missing SV_Position".into()),
-        };
-        let constants = self.s.layer_constants_handle();
-        let args = super::join::Args {
-            inputs: vec![position, lut_f, ungraded, grade_log, scale, vec![flag]],
-            texture,
-            sampler,
-            constants,
-        };
-        let (exit, out) = super::join::emit(&mut self.s, self.cur, super::join::HDR, &args)?;
-        self.cur = exit;
-        Ok(out[..3].iter().map(|&x| self.as_int(x)).collect())
     }
 
     /// Preserve the finite bloom policy before any blend, including the SDR path.
@@ -20224,74 +20252,6 @@ impl<'a> Lower<'a> {
         let bounded = self.s.op(c, "binary.f32", Attr::ReadNone, self.s.t.f32, 36, &[nonnegative, hi]);
         let result = self.s.m.select(c, finite, bounded, zero);
         self.as_int(result)
-    }
-
-    /// The earlier PQ blit used triangular output dither when the native dither was disabled.
-    fn pq_dither(&mut self) -> Option<(V, V, [V; 2])> {
-        let site = self.hdr_sites.blit?;
-        let native = self.i32_of(site.dither_flag?).ok()?;
-        let mode = self.i32_of(site.mode).ok()?;
-        let id = self.s.inputs.iter().position(|e| e.kind == 3 && e.cols >= 2)?;
-        let mut position = [self.s.m.i32(0); 2];
-        for (col, value) in position.iter_mut().enumerate() {
-            let (Val::I32(input) | Val::Bit(input)) = self.load_any_input(id, col as u8) else { return None };
-            let input = if self.s.m.type_of(input) == self.s.t.f32 { input } else { self.as_float(input) };
-            *value = self.s.m.cast(self.cur, Cast::FpToUi, input, self.s.t.i32);
-        }
-        let c = self.cur;
-        let h = self.s.layer_constants_handle();
-        let row = self.s.m.i32(6);
-        let v = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
-        let strength = self.s.m.extract(c, v, 0);
-        let strength = self.as_float(strength);
-        let zero_f = self.s.m.f32(0);
-        let positive = self.s.m.cmp(c, pred::OGT, strength, zero_f);
-        let zero = self.s.m.i32(0);
-        let native_off = self.s.m.cmp(c, pred::EQ, native, zero);
-        let pq = self.s.m.i32(3);
-        let pq = self.s.m.cmp(c, pred::EQ, mode, pq);
-        let enabled = self.s.m.bin(c, Bin::And, positive, native_off);
-        let enabled = self.s.m.bin(c, Bin::And, enabled, pq);
-        let step = self.s.m.f32((1.0f32 / 1023.0).to_bits());
-        let step = self.s.m.bin(c, Bin::Mul, strength, step);
-        Some((enabled, step, position))
-    }
-
-    fn pq_dither_channel(&mut self, src: V, col: u8, (enabled, step, [x, y]): (V, V, [V; 2])) -> V {
-        let c = self.cur;
-        let int = |me: &mut Self, op, a, k| {
-            let k = me.s.m.i32(k);
-            me.s.m.bin(c, op, a, k)
-        };
-        let x = int(self, Bin::Mul, x, 1973);
-        let y = int(self, Bin::Mul, y, 9277);
-        let seed = self.s.m.bin(c, Bin::Add, x, y);
-        let hash = |me: &mut Self, channel: u8| {
-            let v = int(me, Bin::Add, seed, u32::from(channel) * 26699);
-            let v = int(me, Bin::Mul, v, 747796405);
-            let v = int(me, Bin::Add, v, 2891336453);
-            let shift = int(me, Bin::LShr, v, 28);
-            let shift = int(me, Bin::Add, shift, 4);
-            let shifted = me.s.m.bin(c, Bin::LShr, v, shift);
-            let v = me.s.m.bin(c, Bin::Xor, shifted, v);
-            let v = int(me, Bin::Mul, v, 277803737);
-            let shifted = int(me, Bin::LShr, v, 22);
-            let v = me.s.m.bin(c, Bin::Xor, shifted, v);
-            let f = me.s.m.cast(c, Cast::UiToFp, v, me.s.t.f32);
-            let inv = me.s.m.f32((1.0f32 / 4294967296.0).to_bits());
-            me.s.m.bin(c, Bin::Mul, f, inv)
-        };
-        let a = hash(self, col);
-        let b = hash(self, col + 3);
-        let sum = self.s.m.bin(c, Bin::Add, a, b);
-        let one = self.s.m.f32(1.0f32.to_bits());
-        let noise = self.s.m.bin(c, Bin::Sub, sum, one);
-        let noise = self.s.m.bin(c, Bin::Mul, noise, step);
-        let value = self.as_float(src);
-        let sum = self.s.m.bin(c, Bin::Add, value, noise);
-        let sum = self.s.op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 7, &[sum]);
-        let out = self.s.m.select(c, enabled, sum, value);
-        self.as_int(out)
     }
 
     /// CS_TemporalResolve2_Water. Adapted from upstream community
@@ -21336,11 +21296,15 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        let pq_dither = if e.target == Target::Color(0) { self.pq_dither() } else { None };
+        let blended = self.footage_export(e.target, (b, i), &stores)?;
         let mut stores = stores.into_iter().peekable();
         while let Some((id, mut col, value, half)) = stores.next() {
             let packed = !self.s.pixel && !primitive && self.packed_f16_pairs.contains(&id);
-            let mut x = self.i32_of(value)?;
+            let blended = blended.filter(|_| col < 3 && half.is_none()).map(|rgb| rgb[usize::from(col)]);
+            let mut x = match blended {
+                Some(f) => self.as_int(f),
+                None => self.i32_of(value)?,
+            };
             if packed {
                 let mut halves = [None; 2];
                 halves[usize::from(col % 2)] = Some((x, half.ok_or("a packed output without a half")?));
@@ -21351,9 +21315,6 @@ impl<'a> Lower<'a> {
                 }
                 x = self.pack_output_halves(halves);
                 col /= 2;
-            }
-            if let Some(dither) = pq_dither.filter(|_| col < 3 && half.is_none()) {
-                x = self.pq_dither_channel(x, col, dither);
             }
             let native_16bit = elements(self, primitive)[id].is_16bit();
             if let Some(high) = half.filter(|_| !packed) {
@@ -21375,7 +21336,7 @@ impl<'a> Lower<'a> {
             let (comp, cached_float) = {
                 let el = &mut elements(self, primitive)[id];
                 el.usage |= 1 << col;
-                (el.comp, self.floats.get(&value).copied())
+                (el.comp, blended.or_else(|| self.floats.get(&value).copied()))
             };
             let (suffix, x) = match comp {
                 _ if packed => (".i32", x),

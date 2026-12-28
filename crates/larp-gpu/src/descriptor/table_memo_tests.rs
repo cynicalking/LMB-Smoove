@@ -2774,3 +2774,95 @@ fn table_reuse_v3_has_packed_shifts_parity_and_inline_list_views_cache() {
     assert_eq!(state.list_view_get(0x100, 1), None);
     assert_eq!(state.list_view_get(0x100, 6), None);
 }
+
+/// The pass that puts hair into the G-buffer names the hair's two colour
+/// textures at each of its dispatches, by the title's list or its indirect
+/// arguments. No other program's looks a view up, and no draw.
+#[test]
+fn only_the_hair_pass_looks_up_the_hairs_colour_tables() {
+    use crate::hairtables::{fills, tests::looked};
+    let Some(gpu) = crate::host::host() else {
+        eprintln!("skip: no D3D12 device");
+        return;
+    };
+    #[repr(align(32))]
+    struct Views([[u32; 8]; 64]);
+    let mut views = Box::new(Views([[0; 8]; 64]));
+    let table = (&raw mut views.0) as u64;
+    let mut heap = crate::descriptor::test_view_heap_with_count(64);
+    heap.start = table;
+    let textures = [(); 2].map(|()| crate::resource::committed_for_paging_test());
+    let desc = [28u32, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+    for (texture, slot) in textures.into_iter().zip([31, 32]) {
+        crate::descriptor::create_srv(std::ptr::null_mut(), texture, &desc, table + slot * 32);
+    }
+    let named = || textures.map(|texture| fills(false, texture as usize));
+    let forget = || textures.iter().for_each(|&texture| crate::hairtables::forget(texture as usize));
+
+    let list = gpu.new_list().expect("host command list");
+    let mut state = State::default();
+    let live = state.live.begin();
+    state.seen.begin(&list, live);
+    state.heaps[0] = (&raw const *heap) as usize;
+    state.compute.push(Root::Table(table));
+    state.compute.push(Root::Table(table));
+    let made = |hash: &str, on: bool| {
+        let (plan, mut translated) = stage_reading(vec![], vec![]);
+        translated.host.stage = larp_shader::HwStage::Cs;
+        translated.threads = Some([8, 8, 1]);
+        crate::perf_flags::with_forced(crate::perf_flags::HAIR_TABLES, on, || {
+            crate::pipeline::test_indirect_split_compute_pipeline(hash, plan, translated)
+        })
+    };
+    const DRAW: u32 = 0;
+    const DISPATCH: u32 = 2;
+    // (An indirect call's arguments are nobody's memory: it ends after the
+    // look, with nothing recorded.)
+    for (hash, on, looks) in [
+        ("1c8165626a581de4", true, 1),
+        ("54bcc8478432ba15", true, 1),
+        ("1c8165626a581de4", false, 0),
+        ("34992f2b65a789a5", true, 0),
+    ] {
+        let pipeline = made(hash, on);
+        state.pipeline = pipeline.as_this() as usize;
+        for indirect in [false, true] {
+            let mut seen = [false; 2];
+            // Again where a texture that a test beside this one let go of
+            // came between.
+            for _ in 0..64 {
+                forget();
+                let before = looked();
+                if indirect {
+                    assert!(!state.execute_indirect(&list, (DISPATCH, 12, 1), 0x10, None));
+                } else {
+                    state.dispatch(&list, 1, 1, 1, false);
+                }
+                assert_eq!(looked() - before, looks, "{hash} indirect {indirect}");
+                seen = named();
+                if looks == 0 || seen == [true; 2] {
+                    break;
+                }
+            }
+            assert_eq!(seen, [looks == 1; 2], "{hash} indirect {indirect}");
+        }
+        let before = looked();
+        assert!(!state.execute_indirect(&list, (DRAW, 16, 1), 0x10, None));
+        assert_eq!(looked(), before, "a draw looks nothing up");
+    }
+    // A table outside its heap, or none: nothing is named, nothing read.
+    let pipeline = made("1c8165626a581de4", true);
+    state.pipeline = pipeline.as_this() as usize;
+    for (base, heap) in [(table + 40 * 32, state.heaps[0]), (table, 0)] {
+        forget();
+        state.heaps[0] = heap;
+        state.compute[0] = Root::Table(base);
+        state.note_hair_tables();
+        assert_eq!(named(), [false; 2]);
+    }
+    state.reset(std::ptr::null_mut());
+    state.live.end();
+    list.close();
+    list.release();
+    textures.into_iter().for_each(crate::resource::release_paging_test_texture);
+}

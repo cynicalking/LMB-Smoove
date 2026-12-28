@@ -111,18 +111,42 @@ pub(crate) fn raw_noise<T: Words>(t: &mut T, x: T::W, y: T::W, seed: T::W, index
     t.op(WordOp::Or, drawn, rest)
 }
 
-/// The sun shadow switches: `LARP_SUN_LEAF_ALPHA`, `LARP_SUN_LEAF_MIP0`, `LARP_SUN_LEAF_LOD_SCALE`, `LARP_SUN_RR`.
+/// `LARP_SUN_HAIR_CASCADES`: the pixels the cascaded shadow maps still shadow where the sun is ray traced
+/// ([`HAIR_PASSES`], [`HAIR_PROGRAMS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HairCascades {
+    /// `0`, the default: none. The rays shadow with hair and on it (`apps/larp` `hair`, the sun's scene).
+    Off,
+    /// `hair`: the hair's own. The default where hair is left out of the sun's scene
+    /// (`LARP_HAIR_SUN_SHADOWS=off`): without it hair glows through its whole volume there.
+    Hair,
+    /// `1`: every pixel of a 16x16 tile with hair in or near it, as the title does.
+    Tile,
+}
+
+/// The sun shadow switches: `LARP_SUN_LEAF_ALPHA`, `LARP_SUN_LEAF_MIP0`, `LARP_SUN_LEAF_LOD_SCALE`,
+/// `LARP_SUN_FULL_RATE`, `LARP_SUN_HAIR_CASCADES`, `LARP_SUN_RR`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub leaf_alpha: bool,
     pub leaf_mip0: bool,
     pub leaf_lod_scale: f32,
+    pub full_rate: bool,
+    /// Which pixels of the tiles around hair the cascaded shadow maps shadow beside the rays.
+    pub hair_cascades: HairCascades,
     pub rr: bool,
 }
 
 impl Settings {
     /// What an unset environment gives.
-    pub const DEFAULT: Self = Self { leaf_alpha: false, leaf_mip0: false, leaf_lod_scale: LEAF_LOD_SCALE, rr: true };
+    pub const DEFAULT: Self = Self {
+        leaf_alpha: true,
+        leaf_mip0: false,
+        leaf_lod_scale: LEAF_LOD_SCALE,
+        full_rate: true,
+        hair_cascades: HairCascades::Off,
+        rr: true,
+    };
 
     /// The settings `var` names, each unset or unreadable value at its default.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
@@ -135,11 +159,20 @@ impl Settings {
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(LEAF_LOD_SCALE);
+        let hair_cascades = match var("LARP_SUN_HAIR_CASCADES").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes" | "tile") => HairCascades::Tile,
+            Some("0" | "off" | "false" | "no") => HairCascades::Off,
+            Some("hair") => HairCascades::Hair,
+            _ if !flag("LARP_HAIR_SUN_SHADOWS", true) => HairCascades::Hair,
+            _ => Self::DEFAULT.hair_cascades,
+        };
         Self {
-            leaf_alpha: flag("LARP_SUN_LEAF_ALPHA", false),
-            leaf_mip0: flag("LARP_SUN_LEAF_MIP0", false),
+            leaf_alpha: flag("LARP_SUN_LEAF_ALPHA", Self::DEFAULT.leaf_alpha),
+            leaf_mip0: flag("LARP_SUN_LEAF_MIP0", Self::DEFAULT.leaf_mip0),
             leaf_lod_scale: scale,
-            rr: flag("LARP_SUN_RR", true),
+            full_rate: flag("LARP_SUN_FULL_RATE", Self::DEFAULT.full_rate),
+            hair_cascades,
+            rr: flag("LARP_SUN_RR", Self::DEFAULT.rr),
         }
     }
 
@@ -168,6 +201,18 @@ pub fn with_settings<R>(s: Settings, f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn rules(hash: u64) -> Option<Vec<u32>> {
     let s = settings();
+    if let Some(pass) = RATE_PASSES.iter().find(|p| p.hash == hash) {
+        // (one word for the rate; where the hair's tiles go to the plain program, a second one)
+        let rate = if s.full_rate { pass.is } else { 0 };
+        return match (s.full_rate, s.hair_cascades == HairCascades::Off) {
+            (false, false) => None,
+            (true, false) => Some(vec![rate]),
+            (_, true) => Some(vec![rate, HAIR_CHANGE]),
+        };
+    }
+    if HAIR_PROGRAMS.iter().any(|p| p.hash == hash) {
+        return (s.hair_cascades == HairCascades::Hair).then(|| vec![HAIR_CHANGE]);
+    }
     let raw = is_rr_program(hash) && s.rr;
     (is_sun_program(hash) && (s.leaf_alpha || raw)).then(|| {
         let mut words = s.words();
@@ -237,6 +282,185 @@ pub(crate) fn leaf_lod(scale: f32, t: f32, width: u32, height: u32) -> f32 {
     far.min(coarsest)
 }
 
+/// A pass that sorts the screen's 16x16 tiles into classes for the sun's ray-traced shadows: the add
+/// that makes the class of a tile to trace, `was` at `at`, becomes `is`, class 22.
+///
+/// `67353810417f6c19` counts the tiles of each class, a pass between makes each class's dispatch size
+/// from the counts, and `4e9b58cc637d9272` writes the tiles into the lists of their classes. A tile to
+/// trace has the class `22 + level`, its level (0 to 2, fewer rays the higher) from the pass's
+/// constants and the tile's bits. At level 0 always (from Fidelity), leaves and what else the title
+/// traces at a fraction of the rate keep up with what casts them. Both passes change together: the
+/// second writes a tile into the list the first counted it in.
+///
+/// Which program takes a class is the CPU's choice: level 0 is the full rate where the title gives its
+/// levels to the full, half and quarter rates, and the half rate where it gives them to the half,
+/// quarter and eighth. shortcut: Fidelity also runs the full-rate code in the two tiled half-rate
+/// programs, through HLSL replacements this build does not have.
+struct RatePass {
+    hash: u64,
+    len: usize,
+    fnv: u64,
+    at: usize,
+    was: u32,
+    is: u32,
+}
+
+const RATE_PASSES: [RatePass; 2] = [
+    // v_add_nc_u32 v3, 22, v3 -> v_mov_b32 v3, 22
+    RatePass {
+        hash: 0x6735_3810_417f_6c19,
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        at: 0x248,
+        was: 0x4A06_0696,
+        is: 0x7E06_0296,
+    },
+    // v_add_nc_u32 v5, 22, v5 -> v_mov_b32 v5, 22
+    RatePass {
+        hash: 0x4e9b_58cc_637d_9272,
+        len: 4544,
+        fnv: 0x4fdb_e2f0_c8d3_ea21,
+        at: 0x244,
+        was: 0x4A0A_0A96,
+        is: 0x7E0A_0296,
+    },
+];
+
+/// The same two passes, the class of a tile's other program: where the sun is ray traced, a tile the
+/// rays shadow also goes to one of the title's "misc" programs, which adds what the rays do not have (the
+/// clouds and the like) without the cascaded shadow maps. For a tile around a character's hair (bit
+/// 0x8000 of its word, `apps/larp` `hair`) that is one of the four `CS_ShadowRenderTiledMiscHair*`
+/// instead: the same program and one block more, which filters the cascades and multiplies their shadow
+/// into every pixel of the tile, not only the hair's. So around hair the maps' coarse, crawling edges
+/// lie over the rays' result.
+///
+/// The title needs those maps for hair: its sun rays meet none (`apps/larp` `hair`), so without them a head
+/// shadows as if bald and hair glows through its whole volume (seen in play). The layer puts hair in the
+/// scene the sun's near rays walk, and those then shadow with it and on it. So by default
+/// ([`HairCascades::Off`]) `v_and_b32 v, 0x8000, word` here loses its bit: a tile the rays shadow goes to
+/// the plain program. `LARP_SUN_HAIR_CASCADES=hair` leaves the tiles to the hair programs and keeps the maps'
+/// shadow to the hair's pixels ([`HAIR_PROGRAMS`]); `1` leaves the title's choice. Only these two passes know
+/// the bit: the two that sort with the sun's rays off (`eae3498e6553afa8`, `b8f3f7979d6bbc50`) send no tile
+/// to the hair programs.
+struct HairPass {
+    hash: u64,
+    /// The and's first word, and where it stands; its literal is the next.
+    at: usize,
+    and: u32,
+}
+
+const HAIR_BIT: u32 = 0x8000;
+/// The rules' word for the hair's change.
+const HAIR_CHANGE: u32 = 0x4841_4952;
+
+const HAIR_PASSES: [HairPass; 2] = [
+    // v_and_b32 v2, 0x8000, v1
+    HairPass { hash: 0x6735_3810_417f_6c19, at: 0x17c, and: 0x3604_02FF },
+    // v_and_b32 v4, 0x8000, v3
+    HairPass { hash: 0x4e9b_58cc_637d_9272, at: 0x178, and: 0x3608_06FF },
+];
+
+/// One of the title's four programs for the tiles around hair (`CS_ShadowRenderTiledMiscHair*`), changed so
+/// that the cascaded shadow maps shadow the hair's pixels only. Each has the block that filters the maps
+/// two or four times (`blocks`), the same way every time:
+///
+/// - it starts with `v_cmp_ne_u32 vcc, 6, material` (the hair is material 6, and takes no normal
+///   offset). The first `s_waitcnt lgkmcnt(0)` after it, which means nothing to the host, becomes
+///   `s_mov_b64 s[100:101], vcc`: the lanes that are not hair. No program of the four uses s99 and up.
+/// - it ends by multiplying the maps' shadow `m` into the pixel's `x`: `v_mul_legacy_f32 x, m, x`,
+///   `v_cmp_lt_f32 vcc, 1e-4, m`, `s_mov_b64 s[24:25], exec`, `v_cndmask_b32 x, m, x, vcc`. It becomes
+///   `v_cndmask_b32 m, m, 1.0, s[100:101]`, the multiply, the `s_mov_b64` and an `s_nop`: `m` is 1 but on
+///   hair. The choice that goes only kept `m` itself where it is at most 1e-4, where the product is
+///   smaller still; the program takes both for full shadow next (`v_cmpx_lt_f32 exec, 1e-4, x`). `m` and
+///   `vcc` are written before they are read again.
+struct HairProgram {
+    hash: u64,
+    len: usize,
+    fnv: u64,
+    /// The wait's place and the multiply's, for each block.
+    blocks: &'static [(usize, usize)],
+}
+
+const HAIR_PROGRAMS: [HairProgram; 4] = [
+    // CS_ShadowRenderTiledMiscHair
+    HairProgram { hash: 0x240c_b516_c1af_0bc3, len: 0x82c0, fnv: 0xcc44_6873_c997_67c6, blocks: &[(0x13b8, 0x289c), (0x4c2c, 0x6104)] },
+    // CS_ShadowRenderTiledMiscHairAlpha
+    HairProgram { hash: 0x1d44_a723_bdeb_bf27, len: 0x90c0, fnv: 0xbc6b_84f7_f5d6_c802, blocks: &[(0x137c, 0x2f74), (0x52f4, 0x6edc)] },
+    // CS_ShadowRenderTiledMiscHairPPPC
+    HairProgram {
+        hash: 0xb4b0_4272_3270_7598,
+        len: 0xff00,
+        fnv: 0x8224_245b_d4cb_fcf6,
+        blocks: &[(0x1438, 0x2920), (0x5214, 0x66f8), (0x8a90, 0x9f78), (0xc834, 0xdd1c)],
+    },
+    // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    HairProgram {
+        hash: 0xabd7_a221_0689_8c66,
+        len: 0x11b00,
+        fnv: 0x9f01_b41d_7161_9e8d,
+        blocks: &[(0x142c, 0x303c), (0x591c, 0x7514), (0x9890, 0xb47c), (0xdd24, 0xf91c)],
+    },
+];
+
+const WAIT: u32 = 0xBF8C_C07F;
+/// `s_mov_b64 s[100:101], vcc`
+const KEEP_NOT_HAIR: u32 = 0xBEE4_046A;
+/// `s_mov_b64 s[24:25], exec`
+const KEEP_EXEC: u32 = 0xBE98_047E;
+const NOP: u32 = 0xBF80_0000;
+
+/// The five words at a block's multiply as they become, or `None` where they are not the title's.
+fn hair_only(was: [u32; 5]) -> Option<[u32; 5]> {
+    let [mul, cmp, tiny, keep, choice] = was;
+    // v_mul_legacy_f32 x, m, x: VOP2, its first operand (9 bits) a VGPR
+    let (m, x) = (mul & 0xff, (mul >> 17) & 0xff);
+    let vop2 = |op: u32| (op << 25) | (x << 17) | (x << 9) | 0x100 | m;
+    let title = [vop2(7), 0x7C02_00FF | (m << 9), 0x38D1_B717, KEEP_EXEC, vop2(1)];
+    // v_cndmask_b32 m, m, 1.0, s[100:101]: VOP3
+    let one = [0xD501_0000 | m, (100 << 18) | (242 << 9) | 0x100 | m];
+    ([mul, cmp, tiny, keep, choice] == title).then_some([one[0], one[1], mul, KEEP_EXEC, NOP])
+}
+
+fn patch_hair(code: &mut [u8]) {
+    let Some(program) = HAIR_PROGRAMS.iter().find(|p| p.len == code.len()) else { return };
+    if settings().hair_cascades != HairCascades::Hair || super::super::by_hash::code_key(code) != program.fnv {
+        return;
+    }
+    let word = |code: &[u8], at: usize| u32::from_le_bytes(code[at..at + 4].try_into().expect("a word"));
+    for &(wait, multiply) in program.blocks {
+        let was = std::array::from_fn(|k| word(code, multiply + 4 * k));
+        // (the program's key is the title's, so both always hold)
+        if let (WAIT, Some(is)) = (word(code, wait), hair_only(was)) {
+            code[wait..wait + 4].copy_from_slice(&KEEP_NOT_HAIR.to_le_bytes());
+            for (k, w) in is.into_iter().enumerate() {
+                code[multiply + 4 * k..multiply + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn patch_rate(code: &mut [u8]) {
+    let Some(pass) = RATE_PASSES.iter().find(|p| p.len == code.len()) else { return };
+    let s = settings();
+    let plain = s.hair_cascades == HairCascades::Off;
+    if !(s.full_rate || plain) || super::super::by_hash::code_key(code) != pass.fnv {
+        return;
+    }
+    if s.full_rate {
+        let word = &mut code[pass.at..pass.at + 4];
+        if *word == pass.was.to_le_bytes() {
+            word.copy_from_slice(&pass.is.to_le_bytes());
+        }
+    }
+    if plain {
+        let hair = HAIR_PASSES.iter().find(|h| h.hash == pass.hash).expect("both passes sort hair");
+        let (and, literal) = code[hair.at..hair.at + 8].split_at_mut(4);
+        if *and == hair.and.to_le_bytes() && *literal == HAIR_BIT.to_le_bytes() {
+            literal.copy_from_slice(&0u32.to_le_bytes());
+        }
+    }
+}
+
 struct Marks {
     len: usize,
     fnv: u64,
@@ -283,6 +507,8 @@ pub(crate) fn body_ordinals(hash: u64) -> std::collections::BTreeSet<u32> {
 }
 
 pub(crate) fn patch_code(code: &mut [u8]) {
+    patch_rate(code);
+    patch_hair(code);
     if BLOCK_MARKS.iter().all(|m| m.len != code.len()) {
         return;
     }
@@ -319,7 +545,14 @@ mod tests {
         assert_eq!(of(&[]), Settings::DEFAULT);
         assert!(!of(&[("LARP_SUN_LEAF_ALPHA", "0")]).leaf_alpha);
         assert!(!of(&[("LARP_SUN_LEAF_ALPHA", " Off ")]).leaf_alpha);
-        assert!(!of(&[("LARP_SUN_LEAF_ALPHA", "junk")]).leaf_alpha);
+        assert!(of(&[("LARP_SUN_LEAF_ALPHA", "junk")]).leaf_alpha);
+        assert!(!of(&[("LARP_SUN_FULL_RATE", "0")]).full_rate);
+        for (value, want) in [("1", HairCascades::Tile), (" Off ", HairCascades::Off), ("hair", HairCascades::Hair)] {
+            assert_eq!(of(&[("LARP_SUN_HAIR_CASCADES", value)]).hair_cascades, want, "{value}");
+        }
+        let bald = ("LARP_HAIR_SUN_SHADOWS", "off");
+        assert_eq!(of(&[bald]).hair_cascades, HairCascades::Hair, "the maps stay where the rays meet no hair");
+        assert_eq!(of(&[bald, ("LARP_SUN_HAIR_CASCADES", "0")]).hair_cascades, HairCascades::Off);
         assert!(of(&[("LARP_SUN_LEAF_ALPHA", " On ")]).leaf_alpha);
         assert!(of(&[("LARP_SUN_LEAF_MIP0", "1")]).leaf_mip0);
         assert!(!of(&[("LARP_SUN_RR", "0")]).rr);
@@ -331,9 +564,9 @@ mod tests {
 
     #[test]
     fn rule_words_tell_every_setting_apart_and_off_ignores_the_rest() {
-        let off = Settings::DEFAULT;
-        let on = Settings { leaf_alpha: true, ..off };
-        assert!(!off.leaf_alpha);
+        let on = Settings::DEFAULT;
+        let off = Settings { leaf_alpha: false, ..on };
+        assert!(on.leaf_alpha);
         assert_eq!(off.words(), Settings { leaf_mip0: true, leaf_lod_scale: 2.0, ..off }.words());
         let words = [
             off.words(),
@@ -354,8 +587,8 @@ mod tests {
 
     #[test]
     fn overrides_reach_rules_only_for_sun_programs() {
-        let on = Settings { leaf_alpha: true, ..Settings::DEFAULT };
-        with_settings(Settings::DEFAULT, || {
+        let on = Settings::DEFAULT;
+        with_settings(Settings { leaf_alpha: false, ..on }, || {
             assert_eq!(rules(PROGRAMS[1]), None);
             assert!(!leaf_alpha(PROGRAMS[1]));
         });
@@ -372,9 +605,10 @@ mod tests {
         assert!(RR_PROGRAMS.windows(2).all(|w| w[0] < w[1]));
         assert!(RR_PROGRAMS.iter().all(|&h| is_sun_program(h)));
         assert!(Settings::DEFAULT.rr);
-        let off = Settings { rr: false, ..Settings::DEFAULT };
+        let raw = Settings { leaf_alpha: false, ..Settings::DEFAULT };
+        let off = Settings { rr: false, ..raw };
         let leaf = Settings { leaf_alpha: true, ..off };
-        let on = with_settings(Settings::DEFAULT, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7]), raw_sun(PROGRAMS[1])));
+        let on = with_settings(raw, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7]), raw_sun(PROGRAMS[1])));
         let gone = with_settings(off, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7])));
         let leaf_only = with_settings(leaf, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1])));
         assert_eq!(on.0, Some(vec![0, 1]));
@@ -382,6 +616,150 @@ mod tests {
         assert_eq!(leaf_only.0, Some([leaf.words(), vec![0]].concat()));
         assert_eq!(leaf_only.1, Some(leaf.words()));
         assert!(on.2 && !on.3 && !gone.2);
+    }
+
+    #[test]
+    fn both_classing_passes_take_the_highest_rate_together_and_only_when_asked() {
+        let text = |w: u32| {
+            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+            crate::gfx10::decode(&code).unwrap()[0].text(false)
+        };
+        for (p, reg) in RATE_PASSES.iter().zip(["v3", "v5"]) {
+            assert!(!is_sun_program(p.hash) && p.at + 4 <= p.len);
+            assert_eq!(text(p.was), format!("v_add_nc_u32 {reg}, 22, {reg}"));
+            assert_eq!(text(p.is), format!("v_mov_b32 {reg}, 22"));
+            let plain = Settings { hair_cascades: HairCascades::Off, ..Settings::DEFAULT };
+            for hair_cascades in [HairCascades::Hair, HairCascades::Tile] {
+                let maps = Settings { hair_cascades, ..Settings::DEFAULT };
+                assert_eq!(with_settings(maps, || rules(p.hash)), Some(vec![p.is]));
+                assert_eq!(with_settings(Settings { full_rate: false, ..maps }, || rules(p.hash)), None);
+            }
+            assert_eq!(with_settings(plain, || rules(p.hash)), Some(vec![p.is, HAIR_CHANGE]));
+            assert_eq!(
+                with_settings(Settings { full_rate: false, ..plain }, || rules(p.hash)),
+                Some(vec![0, HAIR_CHANGE])
+            );
+            let mut other = vec![0u8; p.len];
+            other[p.at..p.at + 4].copy_from_slice(&p.was.to_le_bytes());
+            let before = other.clone();
+            with_settings(Settings::DEFAULT, || patch_code(&mut other));
+            assert_eq!(other, before, "another program of the same length");
+        }
+    }
+
+    #[test]
+    fn a_hair_blocks_words_become_the_choice_of_one_off_the_hair() {
+        let text = |words: &[u32]| -> Vec<String> {
+            let code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect()
+        };
+        assert_eq!(text(&[KEEP_NOT_HAIR])[0], "s_mov_b64 s[100:101], vcc");
+        // 240cb516c1af0bc3 at 0x289c
+        let title = [0x0E10_1120, 0x7C02_40FF, 0x38D1_B717, KEEP_EXEC, 0x0210_1120];
+        let now = text(&hair_only(title).unwrap());
+        assert_eq!(now[0], "v_cndmask_b32 v32, v32, 1.0, s[100:101]");
+        assert_eq!(now[1], "v_mul_legacy_f32 v8, v32, v8");
+        assert_eq!(&now[2..5], ["s_mov_b64 s[24:25], exec", "s_nop 0x0000", "s_endpgm"]);
+        for k in 0..5 {
+            let mut other = title;
+            other[k] ^= 1 << 9;
+            assert_eq!(hair_only(other), None, "word {k}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires LARP_DETERMINISM_CORPUS with the four hair programs' .dxbc containers"]
+    fn corpus_hair_programs_keep_the_maps_to_the_hair_only_when_asked() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_DETERMINISM_CORPUS").unwrap());
+        let mut others = Vec::new();
+        for p in &HAIR_PROGRAMS {
+            let raw = std::fs::read(dir.join(format!("{:016x}.dxbc", p.hash))).unwrap();
+            let c = crate::Container::parse(&raw).unwrap();
+            let stored = crate::native::native_programs(c.part(crate::FourCC::DXIL).unwrap().data).unwrap()[0].code.clone();
+            let key = (stored.len(), super::super::super::by_hash::code_key(&stored));
+            if key != (p.len, p.fnv) {
+                others.push(format!("{:016x} {:#x} {:#018x}", p.hash, key.0, key.1));
+                continue;
+            }
+            for hair_cascades in [HairCascades::Off, HairCascades::Hair, HairCascades::Tile] {
+                with_settings(Settings { hair_cascades, ..Settings::DEFAULT }, || {
+                    let mut now = stored.clone();
+                    patch_code(&mut now);
+                    let words: Vec<usize> =
+                        (0..stored.len()).step_by(4).filter(|&k| stored[k..k + 4] != now[k..k + 4]).collect();
+                    let hair = hair_cascades == HairCascades::Hair;
+                    // (the wait; and of the five at the multiply all but the kept `s_mov_b64`)
+                    let expected: Vec<usize> = p
+                        .blocks
+                        .iter()
+                        .filter(|_| hair)
+                        .flat_map(|&(w, m)| [w, m, m + 4, m + 8, m + 16])
+                        .collect();
+                    assert_eq!(words, expected, "{:016x} {hair_cascades:?}", p.hash);
+                    assert_eq!(rules(p.hash).is_some(), hair);
+                });
+            }
+        }
+        assert!(others.is_empty(), "other lengths or keys: {others:?}");
+    }
+
+    #[test]
+    fn the_hair_test_of_both_classing_passes_is_the_and_with_its_bit() {
+        for (h, (d, s)) in HAIR_PASSES.iter().zip([("v2", "v1"), ("v4", "v3")]) {
+            let text = |bit: u32| {
+                let code: Vec<u8> = [h.and, bit, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+                crate::gfx10::decode(&code).unwrap()[0].text(false)
+            };
+            assert!(text(HAIR_BIT).starts_with(&format!("v_and_b32 {d}, ")) && text(HAIR_BIT).ends_with(s), "{}", text(HAIR_BIT));
+            assert!(text(0).starts_with(&format!("v_and_b32 {d}, ")));
+            assert!(RATE_PASSES.iter().any(|p| p.hash == h.hash && h.at + 8 <= p.at));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires LARP_DETERMINISM_CORPUS with the two classing passes' .dxbc containers"]
+    fn corpus_classing_passes_send_hair_to_the_plain_program_only_when_asked() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_DETERMINISM_CORPUS").unwrap());
+        for h in &HAIR_PASSES {
+            let raw = std::fs::read(dir.join(format!("{:016x}.dxbc", h.hash))).unwrap();
+            let c = crate::Container::parse(&raw).unwrap();
+            let stored =
+                || crate::native::native_programs(c.part(crate::FourCC::DXIL).unwrap().data).unwrap()[0].code.clone();
+            use HairCascades::{Hair, Off, Tile};
+            for (full_rate, hair_cascades) in
+                [(false, Off), (false, Hair), (false, Tile), (true, Off), (true, Hair), (true, Tile)]
+            {
+                with_settings(Settings { full_rate, hair_cascades, ..Settings::DEFAULT }, || {
+                    let (was, mut now) = (stored(), stored());
+                    patch_code(&mut now);
+                    let words: Vec<usize> = (0..was.len() / 4).filter(|k| was[4 * k..4 * k + 4] != now[4 * k..4 * k + 4]).collect();
+                    let rate = RATE_PASSES.iter().find(|p| p.hash == h.hash).unwrap().at / 4;
+                    let expected: Vec<usize> =
+                        (hair_cascades == Off).then_some(h.at / 4 + 1).into_iter().chain(full_rate.then_some(rate)).collect();
+                    assert_eq!(words, expected, "{:016x} {full_rate} {hair_cascades:?}", h.hash);
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires LARP_DETERMINISM_CORPUS with the two classing passes' .dxbc containers"]
+    fn corpus_classing_passes_are_patched_at_the_class() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_DETERMINISM_CORPUS").unwrap());
+        for p in &RATE_PASSES {
+            let raw = std::fs::read(dir.join(format!("{:016x}.dxbc", p.hash))).unwrap();
+            let c = crate::Container::parse(&raw).unwrap();
+            let word = |full_rate: bool| {
+                with_settings(Settings { full_rate, ..Settings::DEFAULT }, || {
+                    let mut code =
+                        crate::native::native_programs(c.part(crate::FourCC::DXIL).unwrap().data).unwrap()[0].code.clone();
+                    assert_eq!((code.len(), super::super::super::by_hash::code_key(&code)), (p.len, p.fnv));
+                    patch_code(&mut code);
+                    u32::from_le_bytes(code[p.at..p.at + 4].try_into().unwrap())
+                })
+            };
+            assert_eq!((word(false), word(true)), (p.was, p.is), "{:016x}", p.hash);
+        }
     }
 
     struct Plain;

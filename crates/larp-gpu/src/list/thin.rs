@@ -1364,6 +1364,7 @@ fn drop_chunk_payloads(words: &[u64]) {
             match op {
                 UPLOAD => drop(Box::from_raw(args[0] as *mut Upload)),
                 RR_EVALUATE => drop(Box::from_raw(args[0] as *mut RrEvaluate)),
+                COPY_TABLE => drop(Box::from_raw(args[0] as *mut TableRows)),
                 _ => {}
             }
         }
@@ -2158,6 +2159,9 @@ const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 const RR_EVALUATE: u64 = after(19);
+/// `COPY_TEXTURE` into a colour table of the hair, after the bytes its source
+/// held when the title recorded it ([`TableRows`], owned by the command).
+const COPY_TABLE: u64 = after(20);
 
 const fn is_pure_state_op(op: u64) -> bool {
     matches!(
@@ -2533,15 +2537,48 @@ extern "system" fn copy_texture_region(
     }
     let f = front(this);
     // SAFETY: checked non-null; title passes copy locations.
-    unsafe {
-        f.retain((*dst).resource);
-        f.retain((*src).resource);
-    }
+    let (to, from) = unsafe { (&*dst, &*src) };
+    f.retain(to.resource);
+    f.retain(from.resource);
     let boxed = !source_box.is_null();
-    f.put_with(
-        COPY_TEXTURE,
-        &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
-        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+    let at = [u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32];
+    let places = [bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))];
+    // By the time a translator makes the copy the title may have written the
+    // next frame's rows over a hair table's source (`crate::hairtables`).
+    let open = !f.closed && f.recording.is_some();
+    match open.then(|| super::table_rows(to, from)).flatten() {
+        Some(bytes) => {
+            let rows = Box::new(TableRows {
+                bytes,
+                #[cfg(test)]
+                _drop_guard: None,
+            });
+            f.put_with(COPY_TABLE, &[Box::into_raw(rows) as u64, at[0], at[1]], &places);
+        }
+        None => f.put_with(COPY_TEXTURE, &at, &places),
+    }
+}
+
+/// What [`super::table_rows`] kept for a [`COPY_TABLE`].
+struct TableRows {
+    bytes: Box<[u8]>,
+    #[cfg(test)]
+    _drop_guard: Option<Arc<()>>,
+}
+
+/// Makes the copy that the words `w` of a `COPY_TEXTURE` hold.
+fn copy_texture(list: This, w: &[u64], rows: Option<&[u8]>) {
+    let boxed = usize::from((w[1] >> 32) != 0);
+    let step = size_of::<CopyLocation>().div_ceil(8);
+    super::copy_texture_region_of(
+        list,
+        at_or(w, 2),
+        w[0] as u32,
+        (w[0] >> 32) as u32,
+        w[1] as u32,
+        at_or(w, 2 + step),
+        at(w, 2 + 2 * step, boxed),
+        rows,
     );
 }
 
@@ -2631,6 +2668,14 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             let evaluate = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
             if !skip {
                 evaluate(list);
+            }
+            continue;
+        }
+        if op == COPY_TABLE {
+            // SAFETY: made by `copy_texture_region`, named once.
+            let rows = unsafe { Box::from_raw(w[0] as *mut TableRows) };
+            if !skip {
+                copy_texture(list, &w[1..], Some(&rows.bytes));
             }
             continue;
         }
@@ -2881,19 +2926,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     at(w, 3 + RECORD, n),
                 );
             }
-            COPY_TEXTURE => {
-                let boxed = usize::from((w[1] >> 32) != 0);
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
+            COPY_TEXTURE => copy_texture(list, w, None),
             _ => {
                 let _ = run_plain(op, list, w);
             }
@@ -3295,6 +3328,44 @@ mod tests {
         assert!(ran.load(Acquire));
     }
 
+    /// With the lists written down first (`LARP_DEFER_LISTS`), a present between the submission of the water and glass
+    /// passes and that of the evaluate gave the two different numbers.
+    #[test]
+    fn rrraw_a_present_between_two_submissions_of_a_frame_does_not_lose_its_surfaces() {
+        let recorded = FrameKey::Boot { generation: crate::rrraw::state::boot_generation(), sequence: 71_000 };
+        let init = |list: &mut List| {
+            let f = list.thin.get_mut().unwrap();
+            f.begin(0, std::ptr::null());
+            f.recording = Some(Arc::new(Recording::with_surface_key(0, Some(recorded))));
+        };
+        let evaluate = |presents: u32| {
+            let mut producer = boxed(0, std::ptr::null(), Made::Front);
+            init(&mut producer);
+            let f = producer.thin.get_mut().unwrap();
+            let capture: RrEvaluate = Box::new(move |_| surfaces::test_capture_owners(recorded));
+            f.recording.as_ref().unwrap().surface_producer.store(true, Release);
+            f.put([RR_EVALUATE, Box::into_raw(Box::new(capture)) as u64]);
+            let producer_ptr: This = (&raw const *producer).cast();
+            assert_eq!(submitted(&[producer_ptr], true).len(), 1);
+            (0..presents).for_each(|_| crate::queue::record_present_for_test());
+
+            let mut evaluation = boxed(0, std::ptr::null(), Made::Front);
+            init(&mut evaluation);
+            let seen = Arc::new(AtomicBool::new(false));
+            let found = seen.clone();
+            let evaluation_ptr: This = (&raw const *evaluation).cast();
+            assert!(defer_rr_evaluate(evaluation_ptr, &[], move |_| {
+                found.store(surfaces::test_eval_takes_owners(surfaces::capture_key().unwrap()), Release);
+            }));
+            list_close(evaluation_ptr);
+            assert_eq!(submitted(&[evaluation_ptr], true).len(), 1);
+            seen.load(Acquire)
+        };
+        assert!(evaluate(0), "the control: no present between them");
+        assert!(evaluate(1), "one present between them");
+        assert!(!evaluate(2), "older than the frame just before");
+    }
+
     #[test]
     fn rrraw_prefix_scans_earlier_host_parts_in_recording_order() {
         use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
@@ -3354,6 +3425,32 @@ mod tests {
             // Drop `rec` without ever translating `chunks`.
         }
         assert!(weak.upgrade().is_none(), "untranslated Upload box must be freed on Recording::drop");
+    }
+
+    #[test]
+    fn a_hair_tables_rows_are_freed_when_their_copy_is_not_made() {
+        let kept = |rows: &Arc<()>| {
+            let rows = Box::new(TableRows { bytes: Box::from([1u8; 32]), _drop_guard: Some(rows.clone()) });
+            vec![COPY_TABLE | (3u64 << 16), Box::into_raw(rows) as u64, 0, 0]
+        };
+        let rows = Arc::new(());
+        // Never translated.
+        let rec = Recording::new(0);
+        rec.inner.lock().unwrap().chunks.push_back(kept(&rows));
+        assert_eq!(Arc::strong_count(&rows), 2);
+        drop(rec);
+        assert_eq!(Arc::strong_count(&rows), 1);
+        // Translated after the title gave the recording up: no list is asked.
+        let words = kept(&rows);
+        translate(std::ptr::null(), &words, &AtomicBool::new(true));
+        assert_eq!(Arc::strong_count(&rows), 1);
+        // Left on a front that starts another recording.
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        front.words.extend(kept(&rows));
+        assert_eq!(Arc::strong_count(&rows), 2);
+        front.begin(0, std::ptr::null());
+        assert_eq!(Arc::strong_count(&rows), 1);
     }
 
     #[test]

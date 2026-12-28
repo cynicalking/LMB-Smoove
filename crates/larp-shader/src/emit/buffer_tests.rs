@@ -2637,6 +2637,71 @@ mod zero_hlsl_nonrt_tests {
         );
     }
 
+    /// The value the atlas holds is `v`, not its square root: the root a store packs and the square
+    /// after a read go, and only those.
+    #[test]
+    fn shadow_atlas_ir_drops_the_stored_root_and_the_square_after_a_read() {
+        let program = |shared: bool| {
+            let mut w = vec![
+                vop1(0x01, 9, 240),   // v9 = 0.5
+                vop1(0x33, 7, v(9)),  // v_sqrt_f32 v7, v9
+            ];
+            w.extend(vop3(0x14b, 7, 255, v(7), 240));
+            w.push(63.0f32.to_bits());
+            w.push(vop1(0x07, 7, v(7)));
+            w.push(vop2(0x1b, 6, 7, int(63)));
+            w.push(vop1(0x11, 6, v(6))); // v_cvt_f32_ubyte0 v6, v6
+            w.extend([vop2(0x07, 6, 6, 255), 0x3c82_0821]); // v_mul_legacy_f32 v6, 1/63, v6
+            w.push(vop2(0x07, 2, 6, v(6))); // v_mul_legacy_f32 v2, v6, v6
+            if shared {
+                w.push(vop2(0x03, 2, 6, v(2))); // v_add_f32 v2, v2, v6: the root is read too
+            }
+            w.push(vop1(0x33, 5, v(2))); // a root no store packs
+            w.push(vop2(0x03, 2, 5, v(2)));
+            w.push(vop1(0x01, 3, int(0)));
+            w.extend(mubuf_store_raw(2, 3, 0));
+            w
+        };
+        let sites = |w: &[u32]| {
+            let mut code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            code.extend(0xBF81_0000u32.to_le_bytes());
+            let p = crate::ir::build(&code, true, 16).unwrap();
+            let found = crate::emit::lower::atlas_roots(&p);
+            (found.roots.len(), found.squares.len())
+        };
+        assert_eq!(sites(&program(false)), (1, 1));
+        assert_eq!(sites(&program(true)), (1, 0), "a root read by anything else keeps its square");
+        let count = |lowering: Lowering| {
+            let (_, ops) = lower_cs_wave64(&program(false), 0, lowering);
+            ops.iter().filter(|o| o.contains("unary.f32")).count()
+        };
+        let plain = count(Lowering::default());
+        assert_eq!(count(Lowering { shadow_atlas: true, ..Lowering::default() }) + 1, plain);
+    }
+
+    #[test]
+    #[ignore = "requires LARP_DETERMINISM_CORPUS with the seven shadow-atlas .dxbc containers"]
+    fn corpus_shadow_atlas_programs_keep_the_value_itself() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_DETERMINISM_CORPUS").unwrap());
+        for (hash, stores, reads) in [
+            (0x002e_93a6_cc2a_a355u64, 2, 2),
+            (0x07c9_3bfb_77fe_cebb, 1, 1),
+            (0x0e64_f14f_ae06_0d04, 4, 4),
+            (0x96cc_b14e_f981_fd85, 4, 8),
+            (0xdbdb_f362_9872_7135, 2, 2),
+            (0xb1eb_5db3_61c1_0621, 2, 9),
+            (0xc078_2359_1d4c_66c0, 2, 9),
+        ] {
+            let raw = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
+            let native = &crate::native::native_programs(
+                crate::Container::parse(&raw).unwrap().part(crate::FourCC::DXIL).unwrap().data,
+            )
+            .unwrap()[0];
+            let found = crate::emit::lower::atlas_roots(&ir::build(&native.code, native.wave64, native.vgprs).unwrap());
+            assert_eq!((found.roots.len(), found.squares.len()), (stores, reads), "{hash:016x}");
+        }
+    }
+
     #[test]
     fn shadow_atlas_ir_ignores_unanchored_shift_six() {
         let mut w = vec![

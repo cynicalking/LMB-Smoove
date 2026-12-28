@@ -266,7 +266,7 @@ fn engine_game_value(key: &str, value: &core::LmbValue) -> Option<LmbValue> {
     let text = value.scalar_text()?.trim().to_ascii_lowercase();
     match (key, text.as_str()) {
         (_, "default") => None,
-        ("hdr_tonemap", "vanilla") => Some(LmbValue::Str("game".to_owned())),
+        ("hdr_tonemap", name) => larp_gpu::renodx::token(name).map(|token| LmbValue::Str(token.to_owned())),
         ("upscaler_sharpening", text) if text.parse::<f64>().is_ok_and(|v| v == 0.0) => Some(LmbValue::Str("off".to_owned())),
         _ => to_engine(value),
     }
@@ -315,7 +315,7 @@ jump = { key = "space", hold = false }
         assert_eq!(get(GRAPHICS, "reflex").as_deref(), Some("boost"));
         assert_eq!(view.get_bool(GRAPHICS, "tree_tessellation_enabled"), Some(true));
         assert_eq!(view.get_bool(GAME, "motion_blur"), Some(false));
-        assert_eq!(get(GAME, "hdr_tonemap").as_deref(), Some("game"));
+        assert_eq!(get(GAME, "hdr_tonemap").as_deref(), Some("vanilla"));
         assert_eq!(view.get_f64(GAME, "upscaler_sharpening"), Some(0.5));
         assert_eq!(get(GAME, "tree_quality").as_deref(), Some("high"));
         for canonical in ["fg_backend", "fg_multiplier", "latency_mode"] {
@@ -336,7 +336,7 @@ jump = { key = "space", hold = false }
         set_game_setting(&mut view, "frame_generation", "4x");
         set_game_setting(&mut view, "reflex", "off");
         set_game_setting(&mut view, "upscaler", "dlss");
-        set_game_setting(&mut view, "hdr_tonemap", "renodrt");
+        set_game_setting(&mut view, "hdr_tonemap", "psychov");
         set_game_setting(&mut view, "motion_blur", "on");
         set_game_setting(&mut view, "tree_quality", "low");
         let saved = LmbDoc::parse(&save(&view));
@@ -345,7 +345,7 @@ jump = { key = "space", hold = false }
         assert_eq!(text(&saved, GRAPHICS, "latency_mode").as_deref(), Some("off"));
         assert_eq!(text(&saved, GRAPHICS, "upscaler").as_deref(), Some("dlss"));
         assert_eq!(text(&saved, GRAPHICS, "ray_reconstruction").as_deref(), Some("false"));
-        assert_eq!(text(&saved, "display", "hdr_tonemap").as_deref(), Some("renodrt"));
+        assert_eq!(text(&saved, "display", "hdr_tonemap").as_deref(), Some("psychov"));
         assert_eq!(text(&saved, GRAPHICS, "motion_blur").as_deref(), Some("true"));
         assert_eq!(text(&saved, "raw_block", "tree_quality").as_deref(), Some("low"));
         assert_eq!(text(&saved, GRAPHICS, "sharpening").as_deref(), Some("0.5"));
@@ -360,10 +360,10 @@ jump = { key = "space", hold = false }
     fn an_engine_edit_of_a_game_key_lands_on_its_canonical_key_and_leaves_no_game_copy() {
         let mut view = load("[graphics]\nmotion_blur = false\n\n[graphics.game]\nmotion_blur = \"off\"\nhdr_tonemap = \"game\"\n");
         set_game_setting(&mut view, "motion_blur", "on");
-        set_game_setting(&mut view, "hdr_tonemap", "renodrt");
+        set_game_setting(&mut view, "hdr_tonemap", "psychov");
         let saved = LmbDoc::parse(&save(&view));
         assert_eq!(text(&saved, GRAPHICS, "motion_blur").as_deref(), Some("true"));
-        assert_eq!(text(&saved, "display", "hdr_tonemap").as_deref(), Some("renodrt"));
+        assert_eq!(text(&saved, "display", "hdr_tonemap").as_deref(), Some("psychov"));
         assert_eq!(saved.section(GAME).count(), 0);
     }
 

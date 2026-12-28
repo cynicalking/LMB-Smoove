@@ -134,10 +134,11 @@ fn shader_hashed(
             } else {
                 (false, false)
             };
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::of_container(stage, bytes),
+                cull: crate::cullfirst::of_container(stage, bytes) || crate::cullfirst::window_draw(&hash),
+                hash,
                 shadow: crate::cullfirst::shadow_container(bytes),
                 flicker_foliage,
                 flicker_transform,
@@ -587,9 +588,6 @@ impl Shader {
                 match &mut done {
                     Ok(t) if t.replaced => {} // Already validated and installed from the sidecars.
                     Ok(t) => {
-                        if self.stage == "pixel" && crate::tonemap::wanted() {
-                            crate::tonemap::note_translation(&self.hash, &t.host.dxil);
-                        }
                         let applied = crate::shader_replace::apply_with_meta(&self.hash, self.stage, &mut t.host);
                         if let Some(applied) = applied {
                             t.replaced = true;
@@ -1776,7 +1774,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 #[cfg(test)]
-pub(crate) use blobs::name_with_hdr as test_blob_name_with_hdr;
+pub(crate) use blobs::name_with_layer as test_blob_name;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
@@ -2127,6 +2125,27 @@ pub(crate) mod shed_tests {
         assert!(cs.dxil.bytes.lock().unwrap().is_some());
         assert!(quad.dxil.bytes.lock().unwrap().is_some());
         run_dispatch();
+
+        // The mark of `crate::hairtables`, where a pipeline is really made
+        // (the other tests' pipelines are put together by hand).
+        for (hash, hair) in [("1c8165626a581de4", true), ("34992f2b65a789a5", false)] {
+            let named = Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                cull: false,
+                shadow: false,
+                flicker_foliage: false,
+                flicker_transform: false,
+                container: catalog::ContainerBytes::Owned(compute_container.into()),
+                translated: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                quad: OnceLock::new(),
+                rr_strip: OnceLock::new(),
+                rr_raw: OnceLock::new(),
+            });
+            let made = host::HostPipeline::new(std::slice::from_ref(&named), None, false).expect("compute PSO");
+            assert_eq!(made.hair_resolve, hair, "{hash}");
+        }
     }
 
     fn fixture(tag: &str) -> std::path::PathBuf {
@@ -2199,7 +2218,7 @@ pub(crate) mod shed_tests {
             let code = variant.as_bytes();
             let entry = crate::shader_cache::CacheEntry::for_test(path.join(variant), code);
             let slot = Dxil::test_with_entry(entry, code.to_vec());
-            let name = |code: &[u8]| blobs::name_with_hdr("graphics", b"root", &[code], "state", false);
+            let name = |code: &[u8]| blobs::name_with_layer("graphics", b"root", &[code], "state", None);
             let before = name(&slot.lease().unwrap());
             assert_eq!(slot.test_evict(), code.len());
             let after = slot.lease().unwrap();

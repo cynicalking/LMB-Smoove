@@ -106,6 +106,22 @@ mod cullfirst;
 pub mod descriptor;
 pub mod device;
 mod draw;
+
+// Shader ABI: low 17 bits identify the night, bits 17..23 carry the
+// fixed occupancy percentage and the high byte is the dusk blend.
+const WINDOW_OCCUPANCY: u32 = 15 << 17;
+static WINDOW_NIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WINDOW_OCCUPANCY);
+
+pub fn set_window_night(night: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let sample = (night & 0xff01_ffff) | WINDOW_OCCUPANCY;
+    if WINDOW_NIGHT.load(Relaxed) != sample {
+        let old = WINDOW_NIGHT.swap(sample, Relaxed);
+        if (old ^ sample) & 0x1ffff != 0 {
+            tracing::info!(night = sample & 0x1ffff, "night windows: updated occupancy");
+        }
+    }
+}
 pub use draw::set_defer_heap_pass;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
@@ -117,6 +133,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod hags;
+mod hairtables;
 pub use hags::scheduling_requested as hags_scheduling_requested;
 mod halves;
 pub mod hdr;
@@ -127,7 +144,6 @@ mod runtime_truth;
 pub mod bug_bundle;
 pub mod hdrshot;
 pub mod monitor;
-pub mod tonemap;
 pub(crate) mod hudless;
 mod host;
 pub use host::probe_primary_gpu;
@@ -153,8 +169,11 @@ mod uber_dump;
 mod uber_guard;
 mod uber_spec;
 pub mod reflex;
+pub mod renodx;
+mod reflexwait;
 pub mod regions;
 mod residency;
+pub mod reshade;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -187,6 +206,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+pub mod vignette;
 mod viking_drop;
 mod flicker;
 mod flicker_indirect;

@@ -530,8 +530,8 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
-    /// Root parameter of the layer's constants (`b13 space50`, `crate::tonemap`) when bound.
-    pub(crate) layer_constants: Option<u32>,
+    /// Root parameter of constants of the layer's own when bound, and which.
+    pub(crate) layer_constants: Option<(u32, LayerConstants)>,
     pub(crate) nvapi_extn_param: Option<u32>,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline using a shader replacement (`Shader::unreplaced_translated`).
@@ -998,6 +998,9 @@ pub(crate) struct HostPipeline {
     /// True for exposure histogram sums (`214cae4f6e1ef745`), which the title
     /// dispatches right after clearing the histograms without a barrier.
     pub(crate) exposure_wait: bool,
+    /// True for the pass that puts hair into the G-buffer, whose table names
+    /// the hair's colour textures (`crate::hairtables`).
+    pub(crate) hair_resolve: bool,
     /// Root parameter indices whose RS 1.1 data volatility is static-while-set
     /// (or data-static), derived from the final root signature layout.
     pub(crate) static_data_params: u64,
@@ -1005,7 +1008,7 @@ pub(crate) struct HostPipeline {
     pub(crate) rtas_params: u64,
     /// Cached CB override target for PostFX composite and local-exposure bilateral grid
     /// shaders when Vignette (Dark Edges) is off (`None` for all other pipelines).
-    pub(crate) vignette_cb: Option<crate::tonemap::VignetteCbTarget>,
+    pub(crate) vignette_cb: Option<crate::vignette::VignetteCbTarget>,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1082,7 +1085,7 @@ fn derive_canonical_param_masks(stages: &[Stage]) -> (u64, u64) {
         for &(_, param) in &s.flat_tables {
             masks.mark(param, false);
         }
-        if let Some(param) = s.layer_constants {
+        if let Some((param, _)) = s.layer_constants {
             masks.mark(param, false);
         }
     }
@@ -1233,23 +1236,71 @@ pub(crate) fn root_descriptor_flags(
     D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
 }
 
-fn hdr_layer_constants(hash: &str) -> bool {
-    crate::shader_replace::layer_constants(hash)
-        || u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::hdr_join::needs_layer_constants)
+/// Constants of the layer's own that a program reads as a root constant buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerConstants {
+    /// The layer's own, in a composite translated with the vignette's switch and in a footage blend
+    /// translated for the mod's tone mappers (`crate::vignette`).
+    Layer,
+    /// The RenoDX mod's settings, in its programs (`crate::renodx`).
+    RenoDx,
 }
 
-fn hdr_layer_cbv(visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
-    D3D12_ROOT_PARAMETER1 {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
-                RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
-                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
-            },
-        },
-        ShaderVisibility: visibility,
+impl LayerConstants {
+    /// What program `hash` reads; with `fallback` its translation runs though it has a replacement.
+    fn of(hash: &str, fallback: bool) -> Option<Self> {
+        if !fallback && crate::shader_replace::layer_constants(hash) {
+            return Some(Self::RenoDx);
+        }
+        let reads = |h| larp_shader::emit::composite::vignette_switched(h) || larp_shader::emit::footage::joined(h);
+        u64::from_str_radix(hash, 16).is_ok_and(reads).then_some(Self::Layer)
     }
+
+    fn place(self) -> (u32, u32) {
+        match self {
+            Self::Layer => (crate::vignette::REGISTER, crate::vignette::SPACE),
+            Self::RenoDx => (crate::renodx::REGISTER, crate::renodx::SPACE),
+        }
+    }
+
+    pub(crate) fn values(self) -> [u32; 32] {
+        match self {
+            Self::Layer => crate::vignette::constants(),
+            Self::RenoDx => crate::renodx::constants(),
+        }
+    }
+
+    /// For a pipeline's name on disk.
+    fn tag(self) -> u64 {
+        match self {
+            Self::Layer => 43,
+            Self::RenoDx => 44,
+        }
+    }
+
+    fn root_cbv(self, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+        let (register, space) = self.place();
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: space,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                },
+            },
+            ShaderVisibility: visibility,
+        }
+    }
+}
+
+/// The block of a pipeline's last stage the vignette's switch makes neutral as it is bound. The RenoDX
+/// mod's programs have their own strengths for it.
+fn vignette_target(stage: &Stage) -> Option<crate::vignette::VignetteCbTarget> {
+    if stage.layer_constants.is_some_and(|(_, layer)| layer == LayerConstants::RenoDx) {
+        return None;
+    }
+    crate::vignette::vignette_cb_target(&stage.shader.hash)
 }
 
 pub(crate) fn root_signature_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
@@ -1654,12 +1705,8 @@ impl HostPipeline {
         let mut canon_made: Option<(ID3D12RootSignature, Arc<[u8]>)> = None;
         let aniso16 = super::samplers::aniso16_enabled();
         let mut gfx_canon = false;
-        let has_layer_constants = stages
-            .iter()
-            .any(|(s, _, _)| hdr_layer_constants(&s.hash));
-        let hdr_mode = stages.iter().find_map(|(shader, _, _)| {
-            u64::from_str_radix(&shader.hash, 16).ok().and_then(larp_shader::emit::hdr_join::cache_tag)
-        });
+        let layer_tag = stages.iter().find_map(|(s, _, _)| LayerConstants::of(&s.hash, fallback)).map(LayerConstants::tag);
+        let has_layer_constants = layer_tag.is_some();
         if try_gfx_canon
             && !has_layer_constants
             && compute.is_none()
@@ -1864,9 +1911,9 @@ impl HostPipeline {
                         stage.nvapi_extn_param = Some(params.len() as u32);
                         super::cs_canon::push_nvapi_table(&mut params, &mut ranges, visibility);
                     }
-                    if hdr_layer_constants(&shader.hash) {
-                        stage.layer_constants = Some(params.len() as u32);
-                        params.push(hdr_layer_cbv(visibility));
+                    if let Some(layer) = LayerConstants::of(&shader.hash, fallback) {
+                        stage.layer_constants = Some((params.len() as u32, layer));
+                        params.push(layer.root_cbv(visibility));
                     }
                     if i == 0 && rect_target == Some(larp_shader::emit::RectTransform::MeshShader) {
                         rect_draw_param = Some(params.len() as u32);
@@ -2182,8 +2229,7 @@ impl HostPipeline {
         if compute.is_some() {
             let native = bound[0].nvapi_extn_param.is_some();
             let salt = if native { "nvapi-u127-s99" } else { "" };
-            let hdr_layer = has_layer_constants;
-            let compute_name = |bytes: &[u8]| super::blobs::name_with_hdr_mode("compute", &root_blob, &[bytes], salt, hdr_layer, hdr_mode);
+            let compute_name = |bytes: &[u8]| super::blobs::name_with_layer("compute", &root_blob, &[bytes], salt, layer_tag);
             let name = compute_name(code_bytes(&code(0)));
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -2217,7 +2263,7 @@ impl HostPipeline {
                     .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
                     .is_none()
             });
-            let vignette_cb = bound.last().and_then(|s| crate::tonemap::vignette_cb_target(&s.shader.hash));
+            let vignette_cb = bound.last().and_then(vignette_target);
             let fast_bind_const_only = vignette_cb.is_none() && bound.iter().all(|s| {
                 !s.plan.memory
                     && !s.plan.structures
@@ -2236,7 +2282,7 @@ impl HostPipeline {
             let sibling = match (bound.first(), raw_program) {
                 (Some(stage), Some(program)) => {
                     let blob = root_blob.to_vec();
-                    let name = move |bytes: &[u8]| super::blobs::name_with_hdr_mode("compute", &blob, &[bytes], salt, hdr_layer, hdr_mode);
+                    let name = move |bytes: &[u8]| super::blobs::name_with_layer("compute", &blob, &[bytes], salt, layer_tag);
                     Some(Sibling::Raw(RawSibling::new(program, stage, &host.device, &root, Box::new(name))))
                 }
                 (Some(stage), None) => rr_strip_sibling(stage, &host.device, &root, compute_name).map(Sibling::Strip),
@@ -2268,6 +2314,7 @@ impl HostPipeline {
                 fast_bind_const_only: fast_bind_const_only && rtas_params == 0,
                 quad_stage: false,
                 exposure_wait: shaders.iter().any(|s| s.hash == "214cae4f6e1ef745"),
+                hair_resolve: shaders.iter().any(|s| crate::hairtables::resolves(&s.hash)),
                 static_data_params,
                 rtas_params,
                 vignette_cb,
@@ -2306,15 +2353,13 @@ impl HostPipeline {
         } else {
             D3D12_PIPELINE_STATE_FLAG_NONE
         };
-        let hdr_layer = has_layer_constants;
         if rect_target == Some(larp_shader::emit::RectTransform::MeshShader) {
-            let name = super::blobs::name_with_hdr_mode(
+            let name = super::blobs::name_with_layer(
                 "graphics rectangles ms",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
-                hdr_layer,
-                hdr_mode,
+                layer_tag,
             );
             let Some(draw_param) = rect_draw_param else {
                 return Self::build(shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
@@ -2348,7 +2393,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host rect mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let vignette_cb = bound.last().and_then(|s| crate::tonemap::vignette_cb_target(&s.shader.hash));
+            let vignette_cb = bound.last().and_then(vignette_target);
             let fast_bind_const_only = vignette_cb.is_none() && bound.iter().all(|s| {
                 !s.plan.memory
                     && !s.plan.structures
@@ -2388,6 +2433,7 @@ impl HostPipeline {
                 fast_bind_const_only: fast_bind_const_only && rtas_params == 0,
                 quad_stage: quad_stage.is_some(),
                 exposure_wait: false,
+                hair_resolve: false,
                 static_data_params,
                 rtas_params,
                 vignette_cb,
@@ -2396,13 +2442,12 @@ impl HostPipeline {
         }
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name_with_hdr_mode(
+            let name = super::blobs::name_with_layer(
                 "mesh triangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
-                hdr_layer,
-                hdr_mode,
+                layer_tag,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -2451,7 +2496,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let vignette_cb = bound.last().and_then(|s| crate::tonemap::vignette_cb_target(&s.shader.hash));
+            let vignette_cb = bound.last().and_then(vignette_target);
             let fast_bind_const_only = vignette_cb.is_none() && bound.iter().all(|s| {
                 !s.plan.memory
                     && !s.plan.structures
@@ -2491,6 +2536,7 @@ impl HostPipeline {
                 fast_bind_const_only: fast_bind_const_only && rtas_params == 0,
                 quad_stage: quad_stage.is_some(),
                 exposure_wait: false,
+                hair_resolve: false,
                 static_data_params,
                 rtas_params,
                 vignette_cb,
@@ -2550,29 +2596,26 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name_with_hdr_mode(
+            Some(gs) => super::blobs::name_with_layer(
                 "graphics rectangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,
-                hdr_layer,
-                hdr_mode,
+                layer_tag,
             ),
-            None if zero_gs_expand => super::blobs::name_with_hdr_mode(
+            None if zero_gs_expand => super::blobs::name_with_layer(
                 "graphics rectangles zero-gs",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
-                hdr_layer,
-                hdr_mode,
+                layer_tag,
             ),
-            None => super::blobs::name_with_hdr_mode(
+            None => super::blobs::name_with_layer(
                 "graphics",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
-                hdr_layer,
-                hdr_mode,
+                layer_tag,
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -2638,7 +2681,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        let vignette_cb = bound.last().and_then(|s| crate::tonemap::vignette_cb_target(&s.shader.hash));
+        let vignette_cb = bound.last().and_then(vignette_target);
         let fast_bind_const_only = vignette_cb.is_none() && bound.iter().all(|s| {
             !s.plan.memory
                 && !s.plan.structures
@@ -2698,6 +2741,7 @@ impl HostPipeline {
             fast_bind_const_only: fast_bind_const_only && rtas_params == 0,
             quad_stage: quad_stage.is_some(),
             exposure_wait: false,
+            hair_resolve: false,
             static_data_params,
             rtas_params,
             vignette_cb,
@@ -3456,29 +3500,26 @@ mod tests {
     fn rect_mode_blob_cache_keys_are_distinct() {
         let root = b"root";
         let code = [b"vs".as_slice(), b"ps".as_slice()];
-        let k_plain = super::super::blobs::name_with_hdr_mode("graphics", root, &code, "state", false, None);
-        let k_gs = super::super::blobs::name_with_hdr_mode(
+        let k_plain = super::super::blobs::name_with_layer("graphics", root, &code, "state", None);
+        let k_gs = super::super::blobs::name_with_layer(
             "graphics rectangles",
             root,
             &[code[0], code[1], b"gs".as_slice()],
             "state",
-            false,
             None,
         );
-        let k_vs = super::super::blobs::name_with_hdr_mode(
+        let k_vs = super::super::blobs::name_with_layer(
             "graphics rectangles zero-gs",
             root,
             &code,
             "state",
-            false,
             None,
         );
-        let k_ms = super::super::blobs::name_with_hdr_mode(
+        let k_ms = super::super::blobs::name_with_layer(
             "graphics rectangles ms",
             root,
             &code,
             "state",
-            false,
             None,
         );
         assert_ne!(k_plain, k_gs);
@@ -3681,12 +3722,14 @@ mod tests {
     }
 
     #[test]
-    fn hdr_layer_uses_two_root_dwords_at_b13_space50() {
-        let param = hdr_layer_cbv(D3D12_SHADER_VISIBILITY_PIXEL);
-        assert_eq!(root_signature_dwords(&[param]), 2);
-        assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
-        let descriptor = unsafe { param.Anonymous.Descriptor };
-        assert_eq!((descriptor.ShaderRegister, descriptor.RegisterSpace), (13, 50));
+    fn the_layers_own_constants_use_two_root_dwords_each_at_their_place() {
+        for (layer, place) in [(LayerConstants::Layer, (13, 50)), (LayerConstants::RenoDx, (0, 50))] {
+            let param = layer.root_cbv(D3D12_SHADER_VISIBILITY_PIXEL);
+            assert_eq!(root_signature_dwords(&[param]), 2);
+            assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
+            let descriptor = unsafe { param.Anonymous.Descriptor };
+            assert_eq!((descriptor.ShaderRegister, descriptor.RegisterSpace), place);
+        }
     }
 
     #[test]
@@ -4023,6 +4066,7 @@ impl HostPipeline {
             fast_bind_const_only: true,
             quad_stage: false,
             exposure_wait: false,
+            hair_resolve: crate::hairtables::resolves(&shader.hash),
             static_data_params: 0,
             rtas_params: 0,
             vignette_cb: None,

@@ -123,7 +123,6 @@ pub enum SettingId {
     TouchpadMap,
     PadFirstPerson,
     WindowMode,
-    HdrBrightness,
     SharpenMode,
     DsTriggers,
     DsHaptics,
@@ -260,30 +259,32 @@ pub enum SettingId {
     RawVrsEnabled,
     RawTimecycleQuality,
     RawManualMipBias,
+    HdrUiNits,
+    HdrGamut,
     HdrExposure,
     HdrHighlights,
     HdrShadows,
     HdrContrast,
     HdrSaturation,
-    HdrHighlightSaturation,
     HdrBlowout,
-    HdrBlackFloor,
+    HdrFlare,
+    HdrSceneGrading,
+    HdrScotopicShift,
+    HdrShadowContrast,
+    HdrHighlightContrast,
+    HdrDetailContrast,
+    HdrBloom,
+    HdrLensFlares,
+    HdrDynamicGradient,
     HdrVignette,
-    HdrDither,
-    HdrHueCorrection,
-    HdrGradeStrength,
-    HdrWhiteClip,
-    HdrGammaCorrection,
-    HdrHueProcessor,
-    HdrPerChannel,
-    HdrBlowoutRestoration,
-    HdrSaturationCorrection,
-    HdrGradeHueCorrection,
-    HdrRenodxUpgrade,
+    HdrFilmGrain,
     MotionBlurScale,
+    RrFireflyClamp,
+    LocalBubbleScale,
+    CsmLambda,
 }
 
-pub const SETTING_COUNT: usize = 203;
+pub const SETTING_COUNT: usize = 204;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -332,7 +333,6 @@ impl SettingId {
         SettingId::TouchpadMap,
         SettingId::PadFirstPerson,
         SettingId::WindowMode,
-        SettingId::HdrBrightness,
         SettingId::SharpenMode,
         SettingId::DsTriggers,
         SettingId::DsHaptics,
@@ -469,27 +469,29 @@ impl SettingId {
         SettingId::RawVrsEnabled,
         SettingId::RawTimecycleQuality,
         SettingId::RawManualMipBias,
+        SettingId::HdrUiNits,
+        SettingId::HdrGamut,
         SettingId::HdrExposure,
         SettingId::HdrHighlights,
         SettingId::HdrShadows,
         SettingId::HdrContrast,
         SettingId::HdrSaturation,
-        SettingId::HdrHighlightSaturation,
         SettingId::HdrBlowout,
-        SettingId::HdrBlackFloor,
+        SettingId::HdrFlare,
+        SettingId::HdrSceneGrading,
+        SettingId::HdrScotopicShift,
+        SettingId::HdrShadowContrast,
+        SettingId::HdrHighlightContrast,
+        SettingId::HdrDetailContrast,
+        SettingId::HdrBloom,
+        SettingId::HdrLensFlares,
+        SettingId::HdrDynamicGradient,
         SettingId::HdrVignette,
-        SettingId::HdrDither,
-        SettingId::HdrHueCorrection,
-        SettingId::HdrGradeStrength,
-        SettingId::HdrWhiteClip,
-        SettingId::HdrGammaCorrection,
-        SettingId::HdrHueProcessor,
-        SettingId::HdrPerChannel,
-        SettingId::HdrBlowoutRestoration,
-        SettingId::HdrSaturationCorrection,
-        SettingId::HdrGradeHueCorrection,
-        SettingId::HdrRenodxUpgrade,
+        SettingId::HdrFilmGrain,
         SettingId::MotionBlurScale,
+        SettingId::RrFireflyClamp,
+        SettingId::LocalBubbleScale,
+        SettingId::CsmLambda,
     ];
 
     pub const fn index(self) -> usize {
@@ -514,26 +516,25 @@ impl SettingId {
             Self::VramLimit => Some("vram_limit"),
             Self::NvapiCvv => Some("nvapi_cvv"),
             Self::Language => Some("language"),
-            Self::HdrExposure => Some("hdr_exposure"),
-            Self::HdrHighlights => Some("hdr_highlights"),
-            Self::HdrShadows => Some("hdr_shadows"),
-            Self::HdrContrast => Some("hdr_contrast"),
-            Self::HdrSaturation => Some("hdr_saturation"),
-            Self::HdrHighlightSaturation => Some("hdr_highlight_saturation"),
-            Self::HdrBlowout => Some("hdr_blowout"),
-            Self::HdrBlackFloor => Some("hdr_black_floor"),
-            Self::HdrVignette => Some("hdr_vignette"),
-            Self::HdrDither => Some("hdr_dither"),
-            Self::HdrHueCorrection => Some("hdr_hue_correction"),
-            Self::HdrGradeStrength => Some("hdr_grade_strength"),
-            Self::HdrWhiteClip => Some("hdr_white_clip"),
-            Self::HdrGammaCorrection => Some("hdr_gamma_correction"),
-            Self::HdrHueProcessor => Some("hdr_hue_processor"),
-            Self::HdrPerChannel => Some("hdr_per_channel"),
-            Self::HdrBlowoutRestoration => Some("hdr_blowout_restoration"),
-            Self::HdrSaturationCorrection => Some("hdr_saturation_correction"),
-            Self::HdrGradeHueCorrection => Some("hdr_grade_hue_correction"),
-            Self::HdrRenodxUpgrade => Some("hdr_renodx_upgrade"),
+            Self::HdrUiNits => Some("renodx_ui_nits"),
+            Self::HdrGamut => Some("renodx_gamut"),
+            Self::HdrExposure => Some("renodx_exposure"),
+            Self::HdrHighlights => Some("renodx_highlights"),
+            Self::HdrShadows => Some("renodx_shadows"),
+            Self::HdrContrast => Some("renodx_contrast"),
+            Self::HdrSaturation => Some("renodx_saturation"),
+            Self::HdrBlowout => Some("renodx_blowout"),
+            Self::HdrFlare => Some("renodx_flare"),
+            Self::HdrSceneGrading => Some("renodx_scene_grading"),
+            Self::HdrScotopicShift => Some("renodx_scotopic_shift"),
+            Self::HdrShadowContrast => Some("renodx_shadow_contrast"),
+            Self::HdrHighlightContrast => Some("renodx_highlight_contrast"),
+            Self::HdrDetailContrast => Some("renodx_detail_contrast"),
+            Self::HdrBloom => Some("renodx_bloom"),
+            Self::HdrLensFlares => Some("renodx_lens_flares"),
+            Self::HdrDynamicGradient => Some("renodx_dynamic_gradient"),
+            Self::HdrVignette => Some("renodx_vignette"),
+            Self::HdrFilmGrain => Some("renodx_film_grain"),
             _ => None,
         }
     }
@@ -548,7 +549,53 @@ impl SettingId {
     }
 }
 
-pub const UNLISTED: [SettingId; 2] = [SettingId::DlssNr, SettingId::RrRtBlend];
+/// The rows F10 leaves out: two of LMB's own, the switch that once hid the raw engine settings (they are always
+/// listed now), and the fifteen fields nothing in the title reads (`larp_settings_core::guide`).
+pub const UNLISTED: [SettingId; 18] = [
+    SettingId::DlssNr,
+    SettingId::RrRtBlend,
+    SettingId::RawTweaks,
+    SettingId::VolumetricsQuality,
+    SettingId::WaterQuality,
+    SettingId::RawDesiredFps,
+    SettingId::RawGraphicsQualityPreset,
+    SettingId::RawTextureQuality,
+    SettingId::RawAsyncComputeEnabled,
+    SettingId::RawGrassLod,
+    SettingId::RawPedMaxTextureQuality,
+    SettingId::RawPomQuality,
+    SettingId::RawShadowLongShadows,
+    SettingId::RawSharpenIntensity,
+    SettingId::RawSsroSampleCount,
+    SettingId::RawTransferQueuesEnabled,
+    SettingId::RawWaterReflectionSsr,
+    SettingId::RawMapMsaa,
+];
+
+/// What to know before changing a raw engine setting, in the place of its plain text: the levels that do the same,
+/// and the ones that damage the picture (the launcher says it at length, `larp_settings_core::guide`).
+fn raw_note(id: SettingId) -> Option<&'static [&'static str]> {
+    Some(match id {
+        SettingId::RawManualMipBias => &["Careful: below 0 textures shimmer, above 0 all blur.", "The upscaler sets the right value by itself."],
+        SettingId::RawVrsEnabled => &["Careful: blocky, smeared places, most of all with DLSS.", "Leave it off."],
+        SettingId::RawDeepsurfaceQuality => &["Careful: Ultra can flicker on sand and mud.", "High is safe."],
+        SettingId::RawShadowAlphaShadowQuality => &["Take High: Ultra is only half its size.", "Shadows of glass and leaves in the shadow maps."],
+        SettingId::RawBvhQuality => &["Below Ultra+ thin shadows can flicker in full streets.", "Takes effect the next time the game starts."],
+        SettingId::RawRtDirectionalShadows | SettingId::RawRtLocalShadows => &["Low is off; Medium, High and Ultra are the same.", "The biggest shadow setting, in looks and in cost."],
+        SettingId::RawLightingQuality | SettingId::RawAlphaTransmission | SettingId::RawShadowGrassShadows | SettingId::RawWaterLightingQuality => {
+            &["Low is less; Medium, High and Ultra are the same.", "Small cost."]
+        }
+        SettingId::RawSubsurfaceScatterQuality | SettingId::RawDecalQuality | SettingId::RawFurDisplayQuality => {
+            &["Low and Medium are the same, and so are High and Ultra.", "Small cost."]
+        }
+        SettingId::RawImposterQuality => &["Flat pictures of far trees.", "Low and Medium are the same."],
+        SettingId::RawDirectionalScreenSpaceShadowQuality | SettingId::RawWorldHeightShadowQuality => {
+            &["0 is off; 1, 2 and 3 are the same.", "Small cost."]
+        }
+        SettingId::RawTreeQuality => &["Ultra keeps trees and plants detailed farthest, High half as far.", "Medium is the game's and the consoles'."],
+        _ => return None,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -579,7 +626,7 @@ pub struct SettingSpec {
 }
 
 pub mod value {
-    pub const PRESET_FIRST_SAVED: u16 = 6;
+    pub const PRESET_FIRST_SAVED: u16 = 7;
     pub const OFF: u16 = 0;
     pub const ON: u16 = 1;
     pub const UPSCALER_DLSS: u16 = 0;
@@ -627,11 +674,10 @@ pub mod value {
     pub const PAD_FIRST_PERSON_SQUARE_DPAD_DOWN: u16 = 1;
     pub const PAD_FIRST_PERSON_STICKS: u16 = 2;
     pub const PAD_FIRST_PERSON_GRIP: u16 = 3;
-    pub const HDR_BRIGHTNESS_NEUTRAL: u16 = 10;
 }
 
 const OFF_ON: &[&str] = &["Off", "On"];
-pub const PRESET_CHOICES: &[&str] = &["Custom", "PS5 Pro", "Series X", "Series S", "Low Spec 8 GB", "High-End PC", "Saved 1", "Saved 2", "Saved 3", "Saved 4"];
+pub const PRESET_CHOICES: &[&str] = &["Custom", "PS5 Pro", "PS5 Pro Lite", "Series X", "Series S", "Low Spec 8 GB", "It's Over", "Saved 1", "Saved 2", "Saved 3", "Saved 4"];
 pub const CUSTOM: &str = "Custom";
 
 const fn same_key(a: &str, b: &str) -> bool {
@@ -829,12 +875,11 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             FgBackend::DlssStreamline.label(),
             FgBackend::DlssNgx.label(),
             FgBackend::Fsr.label(),
-            FgBackend::Xess.label(),
             FgBackend::Mvfg.label(),
         ],
         default: 0,
         blurb: [
-            "Auto chooses a backend for your upscaler and hardware.",
+            "Auto fits your card. With OptiScaler, XeFG takes DLSS's place.",
             "Choose a backend here and restart to apply it.",
         ],
     },
@@ -1094,7 +1139,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     },
     SettingSpec {
         id: SettingId::HdrPaperWhite,
-        label: "HDR Paper White",
+        label: "HDR Game Brightness",
         home: Tab::DisplayHdr,
         advanced: false,
         when: When::Now,
@@ -1105,8 +1150,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         ],
         default: 6,
         blurb: [
-            "Controls midtone and non-peak brightness in HDR.",
-            "200 nits is reference; adjust live to match room lighting.",
+            "How bright white is in the scene, in nits.",
+            "203 is the reference. Not used by Vanilla.",
         ],
     },
     SettingSpec {
@@ -1276,25 +1321,6 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Borderless", "Fullscreen", "Windowed"],
         default: value::WINDOW_BORDERLESS,
         blurb: ["Chooses how the game window fills the screen.", "Changes apply immediately."],
-    },
-    SettingSpec {
-        id: SettingId::HdrBrightness,
-        label: "HDR Brightness",
-        home: Tab::DisplayHdr,
-        advanced: false,
-        when: When::Now,
-        control: Control::Slider,
-        options: &[
-            "0.50", "0.55", "0.60", "0.65", "0.70", "0.75", "0.80", "0.85", "0.90", "0.95", "1.00",
-            "1.05", "1.10", "1.15", "1.20", "1.25", "1.30", "1.35", "1.40", "1.45", "1.50", "1.55",
-            "1.60", "1.65", "1.70", "1.75", "1.80", "1.85", "1.90", "1.95", "2.00", "0.25", "2.50",
-            "3.00", "4.00",
-        ],
-        default: value::HDR_BRIGHTNESS_NEUTRAL,
-        blurb: [
-            "Scales HDR brightness below the peak.",
-            "Changes apply straight away.",
-        ],
     },
     SettingSpec {
         id: SettingId::SharpenMode,
@@ -1776,14 +1802,17 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     },
     SettingSpec {
         id: SettingId::HdrTonemap,
-        label: "HDR Tone Mapping",
+        label: "HDR Tone Mapper (RenoDX)",
         home: Tab::DisplayHdr,
-        advanced: true,
+        advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Game", "Off", "RenoDRT", "RenoDX", "PsychoV", "ACES", "DICE", "Reinhard"],
-        default: 0,
-        blurb: ["How HDR highlights are mapped to your display.", "Changes apply straight away."],
+        options: &["Off", "Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"],
+        default: 3,
+        blurb: [
+            "Musa's RenoDX mod. Vanilla is the game's own HDR picture.",
+            "Changes apply straight away; from Off, at the next start.",
+        ],
     },
     SettingSpec {
         id: SettingId::DsHapticsGain,
@@ -2597,7 +2626,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5c8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Full tree and plant models: High 2x, Ultra 4x as far.", "Takes effect the next time the game starts."],
     },
     SettingSpec {
         id: SettingId::RawImposterQuality,
@@ -2820,164 +2849,156 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: ["Engine field 0x620; Game default leaves it.", "Takes effect the next time the game starts."],
     },
     game_row!(
+        HdrUiNits,
+        DisplayHdr,
+        Slider,
+        "HDR UI Brightness",
+        "How bright white is in the interface, in nits.",
+        "Not used by Vanilla."
+    ),
+    game_row!(
+        HdrGamut,
+        DisplayHdr,
+        Choice,
+        "HDR Gamut Target",
+        "The colours PhotopicDRT keeps the picture within.",
+        "Auto: your display's, as Windows reports them."
+    ),
+    game_row!(
         HdrExposure,
         DisplayHdr,
         Slider,
         "HDR Exposure",
-        "Adjusts the overall brightness of the HDR scene.",
-        "Applies live while HDR grading is active."
+        "Scales the scene's brightness before tone mapping.",
+        "1.00 is the game's."
     ),
     game_row!(
         HdrHighlights,
         DisplayHdr,
         Slider,
         "HDR Highlights",
-        "Changes brightness in the lightest parts of the scene.",
-        "Applies live while HDR grading is active."
+        "Brightens or darkens the highlights above mid gray.",
+        "50 is neutral. PhotopicDRT and PsychoV."
     ),
     game_row!(
         HdrShadows,
         DisplayHdr,
         Slider,
         "HDR Shadows",
-        "Changes brightness in the darkest parts of the scene.",
-        "Applies live while HDR grading is active."
+        "Brightens or darkens the shadows below mid gray.",
+        "50 is neutral. PhotopicDRT and PsychoV."
     ),
     game_row!(
         HdrContrast,
         DisplayHdr,
         Slider,
         "HDR Contrast",
-        "Changes the difference between light and dark tones.",
-        "Applies live while HDR grading is active."
+        "Raises or lowers contrast around mid gray.",
+        "50 is neutral. PhotopicDRT and PsychoV."
     ),
     game_row!(
         HdrSaturation,
         DisplayHdr,
         Slider,
         "HDR Saturation",
-        "Changes overall color intensity in the HDR scene.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrHighlightSaturation,
-        DisplayHdr,
-        Slider,
-        "HDR Highlight Saturation",
-        "Changes color intensity in bright highlights.",
-        "Applies live while HDR grading is active."
+        "Adds or removes colour everywhere.",
+        "50 is neutral. PhotopicDRT and PsychoV."
     ),
     game_row!(
         HdrBlowout,
         DisplayHdr,
         Slider,
-        "HDR Highlight Blowout",
-        "Adjusts how bright colors fade toward white.",
-        "Applies live while HDR grading is active."
+        "HDR Blowout",
+        "Fades the brightest highlights toward white.",
+        "0 is none. PhotopicDRT only."
     ),
     game_row!(
-        HdrBlackFloor,
+        HdrFlare,
         DisplayHdr,
         Slider,
-        "HDR Black Floor",
-        "Raises the darkest black level in the HDR scene.",
-        "Applies live while HDR grading is active."
+        "HDR Flare",
+        "Darkens the deepest shadows, nothing brighter.",
+        "0 is none. PhotopicDRT only."
+    ),
+    game_row!(
+        HdrSceneGrading,
+        DisplayHdr,
+        Slider,
+        "HDR Scene Grading",
+        "Strength of the game's contrast, curves and grading.",
+        "100 is the game's."
+    ),
+    game_row!(
+        HdrScotopicShift,
+        DisplayHdr,
+        Slider,
+        "HDR Scotopic Shift",
+        "Strength of the blue shift in dark areas.",
+        "100 is the game's."
+    ),
+    game_row!(
+        HdrShadowContrast,
+        DisplayHdr,
+        Slider,
+        "HDR Local Shadow Contrast",
+        "Strength of local exposure in the shadows.",
+        "100 is the game's."
+    ),
+    game_row!(
+        HdrHighlightContrast,
+        DisplayHdr,
+        Slider,
+        "HDR Local Highlight Contrast",
+        "Strength of local exposure in the highlights.",
+        "100 is the game's."
+    ),
+    game_row!(
+        HdrDetailContrast,
+        DisplayHdr,
+        Slider,
+        "HDR Local Detail Contrast",
+        "Strength of local exposure's fine detail.",
+        "100 is the game's."
+    ),
+    game_row!(
+        HdrBloom,
+        DisplayHdr,
+        Slider,
+        "HDR Bloom",
+        "Strength of the game's bloom.",
+        "100 is the game's."
+    ),
+    game_row!(
+        HdrLensFlares,
+        DisplayHdr,
+        Slider,
+        "HDR Lens Flares",
+        "Strength of the game's lens flares and star glare.",
+        "100 is the game's."
+    ),
+    game_row!(
+        HdrDynamicGradient,
+        DisplayHdr,
+        Slider,
+        "HDR Dynamic Gradient",
+        "Strength of the dark and tinted screen edges.",
+        "100 is the game's."
     ),
     game_row!(
         HdrVignette,
         DisplayHdr,
         Slider,
         "HDR Vignette",
-        "Changes how much the edges of the picture darken.",
-        "Applies live while HDR grading is active."
+        "Strength of the game's separate round vignette.",
+        "100 is the game's."
     ),
     game_row!(
-        HdrDither,
+        HdrFilmGrain,
         DisplayHdr,
         Slider,
-        "HDR Dither",
-        "Adds fine noise to reduce bands in HDR gradients.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrHueCorrection,
-        DisplayHdr,
-        Slider,
-        "HDR Hue Correction",
-        "Adjusts how closely bright colors keep their hue.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrGradeStrength,
-        DisplayHdr,
-        Slider,
-        "HDR Grade Strength",
-        "Adjusts how strongly the game's color grade is applied.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrWhiteClip,
-        DisplayHdr,
-        Slider,
-        "HDR White Clip",
-        "Adjusts where the tone mapper clips bright whites.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrGammaCorrection,
-        DisplayHdr,
-        Choice,
-        "HDR Gamma Correction",
-        "Chooses the gamma correction applied to the grade.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrHueProcessor,
-        DisplayHdr,
-        Choice,
-        "HDR Hue Processor",
-        "Chooses the color model used for hue correction.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrPerChannel,
-        DisplayHdr,
-        Choice,
-        "HDR Per-Channel Tone Mapping",
-        "Tone-maps each color channel separately when enabled.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrBlowoutRestoration,
-        DisplayHdr,
-        Slider,
-        "HDR Blowout Restoration",
-        "Restores color in bright areas during tone mapping.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrSaturationCorrection,
-        DisplayHdr,
-        Slider,
-        "HDR Saturation Correction",
-        "Adjusts saturation compensation in the HDR grade.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrGradeHueCorrection,
-        DisplayHdr,
-        Slider,
-        "HDR Grade Hue Correction",
-        "Reduces hue shifts from the game's color grade.",
-        "Applies live while HDR grading is active."
-    ),
-    game_row!(
-        HdrRenodxUpgrade,
-        DisplayHdr,
-        Choice,
-        "HDR Grade Upgrade (RenoDX)",
-        "Uses RenoDX to carry the game's SDR grade into HDR.",
-        "Applies live while HDR grading is active."
+        "HDR Film Grain",
+        "RenoDX's fine moving grain, by ShortFuse.",
+        "0 is none, 50 its usual strength. Not used by Vanilla."
     ),
     SettingSpec {
         id: SettingId::MotionBlurScale,
@@ -2991,6 +3012,57 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: [
             "Scales motion blur shutter length when Motion Blur is on.",
             "Changes apply straight away.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::RrFireflyClamp,
+        label: "RR Firefly Clamp",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &[
+            "Off", "32.0", "16.0", "12.0", "8.0", "6.0", "4.0", "3.0", "2.0", "1.5", "1.0",
+            "0.75", "0.50", "0.35", "0.25", "0.15",
+        ],
+        default: 8,
+        blurb: [
+            "Per-pixel HDR soft-knee ceiling on Beer RR reflections.",
+            "Tames wood/metal white spikes without blur; live.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::LocalBubbleScale,
+        label: "Local Shadow Bubble",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &[
+            "Off", "1.25", "1.50", "1.75", "2.00", "2.25", "2.50", "2.75", "3.00", "3.50",
+            "4.00", "4.50", "5.00", "5.50", "6.00",
+        ],
+        default: 0,
+        blurb: [
+            "Scales the sharp close-up local-light shadow bubble radius.",
+            "Higher keeps night shadows crisp farther away; live.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::CsmLambda,
+        label: "Sun Cascade Lambda",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &[
+            "Stock", "0.95", "0.90", "0.86", "0.82", "0.78", "0.74", "0.70", "0.65", "0.60",
+            "0.55", "0.50",
+        ],
+        default: 5,
+        blurb: [
+            "Adjusts daytime CSM sun shadow cascade split distribution.",
+            "Lower pushes sharp Cascade 0 farther (recommended: 0.78); live.",
         ],
     },
 ];
@@ -3012,6 +3084,24 @@ pub fn rr_controls(settings: &Settings, id: SettingId) -> bool {
     }
 }
 
+/// Whether the RenoDX mod leaves `id` out with the tone mapper chosen, by the rules of its own panel
+/// (`addon.cpp`, `is_enabled`). The peak stays: the title is told it too.
+fn renodx_idle(settings: &Settings, id: SettingId) -> bool {
+    const OFF: u16 = 0;
+    const VANILLA: u16 = 1;
+    const PHOTOPIC_DRT: u16 = 3;
+    const PSYCHOV: u16 = 4;
+    let Some(mapper) = settings.known(SettingId::HdrTonemap) else { return false };
+    match id {
+        SettingId::HdrPaperWhite | SettingId::HdrUiNits | SettingId::HdrFilmGrain => mapper == OFF || mapper == VANILLA,
+        SettingId::HdrGamut | SettingId::HdrBlowout | SettingId::HdrFlare => mapper != PHOTOPIC_DRT,
+        SettingId::HdrHighlights | SettingId::HdrShadows | SettingId::HdrContrast | SettingId::HdrSaturation => {
+            mapper != PHOTOPIC_DRT && mapper != PSYCHOV
+        }
+        _ => mapper == OFF && id != SettingId::HdrTonemap && id != SettingId::HdrPeak && id.game_key().is_some_and(|key| key.starts_with("renodx_")),
+    }
+}
+
 pub fn row_disabled_reason(settings: &Settings, id: SettingId) -> Option<&'static str> {
     let upscaler = settings.known(SettingId::Upscaler);
     match id {
@@ -3019,6 +3109,10 @@ pub fn row_disabled_reason(settings: &Settings, id: SettingId) -> Option<&'stati
         SettingId::DlssPreset if rr_controls(settings, id)
             || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) => Some("DLSS only"),
         SettingId::UpscaleQuality if rr_controls(settings, id) => Some("Using RR Mode"),
+        _ if renodx_idle(settings, id) => Some("Not used by this tone mapper"),
+        SettingId::HdrVignette | SettingId::HdrDynamicGradient if settings.known(SettingId::Vignette) == Some(value::OFF) => {
+            Some("Vignette (Dark Edges) is off")
+        }
         SettingId::FrameGen
             if upscaler == Some(value::UPSCALER_OFF)
                 && settings.known(SettingId::FrameGen).is_none_or(|fg| fg == value::FG_OFF) =>
@@ -3139,7 +3233,7 @@ impl Settings {
         }
     }
 
-    pub(crate) fn blurb(&self, id: SettingId) -> &'static [&'static str] {
+    pub fn blurb(&self, id: SettingId) -> &'static [&'static str] {
         if id == SettingId::FgCamera {
             return &[
                 "Camera data sent to DLSS Frame Generation.",
@@ -3147,6 +3241,9 @@ impl Settings {
                 "render-frame matrices to reduce character warble;",
                 "Real uses legacy CPU camera.",
             ];
+        }
+        if let Some(note) = raw_note(id) {
+            return note;
         }
         if id != SettingId::StreamlineFg {
             return &id.spec().blurb;
@@ -3170,15 +3267,11 @@ impl Settings {
                 "Uses AMD's frame generation on supported GPUs, up to 2×.",
                 "Restart to apply.",
             ],
-            Some(FgBackend::Xess) => &[
-                "Uses Intel's frame generation. Intel Arc supports up to 4×.",
-                "Restart to apply.",
-            ],
             Some(FgBackend::Mvfg) => &[
                 "Uses the game's motion to generate frames at 2×–6×.",
                 "Works on RTX 40/50 without Streamline. Restart to apply.",
             ],
-            Some(FgBackend::Auto) | None => &id.spec().blurb,
+            Some(FgBackend::Auto | FgBackend::Xess) | None => &id.spec().blurb,
         }
     }
 
@@ -3240,7 +3333,7 @@ impl Rows {
         for s in &CATALOG {
             let labelled = !wanted.is_empty() && s.label.to_lowercase().contains(&wanted);
             let renodx = s.id.game_key().is_some_and(|key| {
-                key.starts_with("hdr_") && matches!(wanted.as_str(), "renodx" | "lut" | "grade")
+                key.starts_with("renodx_") && matches!(wanted.as_str(), "renodx" | "musa" | "tone map" | "tonemap")
             });
             if s.id.listed() && (raw || !s.id.is_raw()) && (labelled || renodx || found(s.id)) {
                 ids[len] = s.id;
@@ -3266,6 +3359,28 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_renodx_rows_rest_as_in_the_mods_own_panel() {
+        let with = |name: &str| {
+            let v = SettingId::HdrTonemap.spec().options.iter().position(|o| *o == name).unwrap() as u16;
+            Settings::defaults().with(SettingId::HdrTonemap, v)
+        };
+        let rests = |name: &str, id| row_disabled_reason(&with(name), id).is_some();
+        for name in ["Off", "Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"] {
+            assert_eq!(rests(name, SettingId::HdrBlowout), name != "PhotopicDRT", "{name}");
+            assert_eq!(rests(name, SettingId::HdrContrast), !matches!(name, "PhotopicDRT" | "PsychoV-37"), "{name}");
+            assert_eq!(rests(name, SettingId::HdrPaperWhite), matches!(name, "Off" | "Vanilla"), "{name}");
+            assert_eq!(rests(name, SettingId::HdrFilmGrain), matches!(name, "Off" | "Vanilla"), "{name}");
+            assert_eq!(rests(name, SettingId::HdrBloom), name == "Off", "{name}");
+            assert!(!rests(name, SettingId::HdrTonemap) && !rests(name, SettingId::HdrPeak), "{name}");
+        }
+        // The menu's switch takes both out of the mod's picture (`larp_gpu::renodx::constants`).
+        let bare = with("PhotopicDRT").with(SettingId::Vignette, value::OFF);
+        for id in [SettingId::HdrVignette, SettingId::HdrDynamicGradient] {
+            assert!(row_disabled_reason(&bare, id).is_some() && !rests("PhotopicDRT", id));
+        }
+    }
 
     #[test]
     fn catalog_is_indexed_by_id() {
@@ -3419,7 +3534,7 @@ mod tests {
         assert_eq!(s.get(SettingId::PadChord), value::ON, "Start and Select open the quick panel");
         assert_eq!(s.label(SettingId::PadFirstPerson), "Off");
         assert_eq!(s.label(SettingId::WindowMode), "Borderless");
-        assert_eq!(s.label(SettingId::HdrBrightness), "1.00");
+        assert_eq!(s.label(SettingId::HdrTonemap), "PhotopicDRT");
         assert_eq!(s.label(SettingId::SharpenMode), "FidelityFX CAS");
         assert_eq!(s.label(SettingId::PerfOverlayStyle), "Modern");
         assert_eq!(s.label(SettingId::PerfCorner), "Top Right");
@@ -3432,7 +3547,8 @@ mod tests {
     fn pc_port_rows_are_honest_about_when_they_apply() {
         for (id, when) in [
             (SettingId::WindowMode, When::Now),
-            (SettingId::HdrBrightness, When::Now),
+            (SettingId::HdrTonemap, When::Now),
+            (SettingId::HdrBloom, When::Now),
             (SettingId::SharpenMode, When::Now),
             (SettingId::PadFirstPerson, When::Now),
             (SettingId::DsTriggers, When::Now),
@@ -3446,9 +3562,8 @@ mod tests {
         ] {
             assert_eq!(id.spec().when, when, "{id:?}");
         }
-        let brightness = SettingId::HdrBrightness.spec();
-        assert_eq!(brightness.control, Control::Slider);
-        assert_eq!((brightness.options.len(), brightness.options[0], brightness.options[30]), (35, "0.50", "2.00"));
+        let bloom = SettingId::HdrBloom.spec();
+        assert_eq!((bloom.control, bloom.options.len()), (Control::Slider, 102));
         let fov = SettingId::FirstPersonFov.spec();
         assert_eq!((fov.control, fov.home, fov.default), (Control::Slider, Tab::Experimental, value::OFF));
         assert!(fov.label.contains("Experimental"));
@@ -3480,8 +3595,13 @@ mod tests {
 
     #[test]
     fn hidden_settings_stay_out_of_tabs_and_search() {
-        let hidden = [SettingId::DlssNr, SettingId::RrRtBlend];
-        assert_eq!(UNLISTED, hidden);
+        use larp_settings_core::guide::{State, of};
+        let hidden = UNLISTED;
+        assert_eq!(hidden[..3], [SettingId::DlssNr, SettingId::RrRtBlend, SettingId::RawTweaks]);
+        // The rest are the fields nothing in the title reads, all of them.
+        let unread = |id: SettingId| id.canon().and_then(|c| of(c.key)).is_some_and(|guide| guide.state == State::NoEffect);
+        assert!(hidden[3..].iter().all(|&id| unread(id)));
+        assert!(SettingId::ALL.into_iter().filter(|&id| unread(id)).all(|id| !id.listed()));
         for tab in Tab::ALL {
             for advanced in [false, true] {
                 let expected: Vec<SettingId> = CATALOG
@@ -3494,7 +3614,7 @@ mod tests {
                 assert_eq!(Rows::for_tab(tab, advanced).as_slice(), expected.as_slice(), "{tab:?} {advanced}");
             }
         }
-        assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq(hidden));
+        assert_eq!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).count(), hidden.len());
         for query in ["RR ray tracing blend", "rr_rt_blend"] {
             assert!(!Rows::search(query, true).as_slice().contains(&SettingId::RrRtBlend));
         }

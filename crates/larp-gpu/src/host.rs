@@ -18882,6 +18882,29 @@ impl HostList {
         Self::record_deferred_fill(&mut deferred, dst, src, len, from);
     }
 
+    /// Whether what the list holds so far writes title memory in
+    /// `[at, at + len)` once it is submitted: a buffer copy, or a shader.
+    /// What is to read it after them then cannot do so before. (A copy of
+    /// `Step::Run` does not say where it writes, and is not known here.)
+    pub(crate) fn writes_later(&self, at: usize, len: usize) -> bool {
+        let meets = |to: usize, n: usize| to < at.saturating_add(len) && at < to.saturating_add(n);
+        self.rec_ref(false).deferred.copies.iter().any(|step| match step {
+            &Step::Copy(to, _, n, _) | &Step::CopyMem(to, _, n) => meets(to, n),
+            &Step::GpuWrite(_, to, n) => meets(to, n),
+            _ => false,
+        })
+    }
+
+    /// The fills of texture copies the list leaves to its submission, as
+    /// (upload memory, title memory, bytes).
+    #[cfg(test)]
+    pub(crate) fn footprint_fills(&self) -> Vec<(usize, usize, usize)> {
+        self.rec_ref(false).deferred.copies.iter().filter_map(|step| match step {
+            &Step::Fill(to, from, n, StepFrom::FillFootprint) => Some((to, from, n)),
+            _ => None,
+        }).collect()
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).
@@ -19290,6 +19313,11 @@ impl HostList {
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
                 }
+                // Words 3, 4 and 10: programs that asked for more groups than one dispatch runs.
+                crate::indirect::note_asked(
+                    [words.add(3).read_volatile(), words.add(4).read_volatile()],
+                    words.add(10).read_volatile(),
+                );
                 // Words 7 and 8: the check of records executed as made
                 // (`crate::indirect::record_check`).
                 #[cfg(feature = "diagnostics")]
@@ -20743,6 +20771,26 @@ pub(crate) fn read_into_vec_fast(src: *const u8, buf: &mut Vec<u8>, n: usize) ->
     ok
 }
 
+/// Reads `len` bytes of title memory at `src` into `dst`, memory of ours
+/// that a texture copy takes them from, while the title records the copy:
+/// what a `Step::Fill` does at the submission, read the same way. False if
+/// a page of them is not readable (`dst` may then hold a part), or lies in
+/// a buffer the GPU owns: the step at the submission knows what to do then.
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    if crate::regions::touches_taken(src as usize, len) {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(src as usize, len);
+    let read = crate::safecopy::step();
+    let whole = read_to_exact(src, dst, len, true);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
+    whole
+}
+
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
@@ -21643,6 +21691,9 @@ struct Presenter {
     /// Dedicated present queue bound to THIS swap chain instance (`None` when
     /// owned by `GRAPHICS` or a Streamline / Skodar / XeSS proxy).
     present_queue: Option<std::sync::Arc<crate::present_queue::PresentQueue>>,
+    /// The queue Streamline's swap chain was made on, where it has one of its own
+    /// ([`crate::present_queue::create_for_streamline`]); it goes after the swap chain.
+    streamline_queue: Option<std::sync::Arc<crate::present_queue::PresentQueue>>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -21654,6 +21705,14 @@ struct Presenter {
     paced: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
+}
+
+impl Presenter {
+    /// Before the swap chain's buffers or the swap chain go: the presents on Streamline's own queue have run. On the
+    /// graphics queue they are waited for with everything else there.
+    fn streamline_presents_end(&self) -> crate::present_queue::DrainOutcome {
+        self.streamline_queue.as_deref().map_or(crate::present_queue::DrainOutcome::Drained, |own| own.idle())
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -23730,11 +23789,14 @@ impl Host {
     fn resize_presenter(&self, p: &mut Presenter, width: u32, height: u32, format: DXGI_FORMAT, frame: u64) -> Option<()> {
         // Presents sent ahead hold back buffers until they have run.
         settle_now(WHY_SYNC);
-        if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), false), frame, Some((width, height))) {
+        if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), false), frame, Some((width, height)))
+            || !drained(p.streamline_presents_end(), frame, Some((width, height)))
+        {
             return None;
         }
         crate::slfg::resizing();
         crate::xefg::resizing();
+        let reshade = crate::reshade::detach();
         // SAFETY: no back buffer is held; every submission was waited for.
         let resized = unsafe {
             p.swap_chain
@@ -23746,6 +23808,9 @@ impl Host {
                 set_shown_swap_size(width, height);
                 crate::indirect::set_output_size(width, height);
                 crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                if let Some(queue) = reshade {
+                    crate::reshade::attach(&p.swap_chain, &queue);
+                }
                 tracing::info!(
                     width,
                     height,
@@ -23838,7 +23903,9 @@ impl Host {
             say_window_gone(p.hwnd, frame);
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), true), frame, None) {
+            if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), true), frame, None)
+                || !drained(p.streamline_presents_end(), frame, None)
+            {
                 return None;
             }
             crate::slfg::resizing();
@@ -23846,6 +23913,7 @@ impl Host {
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            crate::reshade::detach();
             *presenter = None;
         }
         if presenter.is_none() {
@@ -23945,6 +24013,11 @@ impl Host {
             } else {
                 None
             };
+            if let Some(own) = p.streamline_queue.as_deref() {
+                // The list below writes a back buffer and the tags' copies, which the last present may still read. A
+                // refusal is a lost device: on with the frame, as without this queue, to where that is found out.
+                self.with_queue(crate::queues::GRAPHICS, |g| own.before_copy(g));
+            }
             let back = staged.clone().unwrap_or_else(|| buffer.clone());
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -24235,6 +24308,7 @@ impl Host {
                         turn.copy_to_back(&self.device, g, &buffer, staging)
                     });
                     if copied {
+                        crate::reshade::before_present();
                         larp_core::flight::note_present_call();
                         let hr = turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
                         presented(hr);
@@ -24244,7 +24318,19 @@ impl Host {
                         crate::pacing::unpaced!(warn, "presents: skipping Present after failed staging->backbuffer copy on PresentQueue");
                         return held;
                     }
+                } else if let Some(own) = p.streamline_queue.as_deref() {
+                    // (ReShade draws on the queue it was given, the graphics queue.)
+                    self.with_graphics_queue(crate::reshade::before_present);
+                    // Behind the picture and its tags; the title's next frame goes on beside it.
+                    self.with_queue(crate::queues::GRAPHICS, |g| own.behind(g));
+                    let turn = own.present();
+                    larp_core::flight::note_present_call();
+                    let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
+                    presented(hr);
+                    turn.presented();
+                    hr
                 } else {
+                    self.with_graphics_queue(crate::reshade::before_present);
                     larp_core::flight::note_present_call();
                     let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
                     presented(hr);
@@ -24370,15 +24456,27 @@ impl Host {
             // Intel XeSS FG swap chain when LARP_XESS_FG=2..4, else Streamline
             // proxy swap chain, else plain swap chain. Dedicated PresentQueue
             // ownership is recorded strictly on the native swap-chain instance.
+            let mut streamline_queue = None;
             let (swap_chain, present_queue) = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 (intel, None)
             } else {
+                let graphics = &self.queues[crate::queues::GRAPHICS];
                 let proxied = crate::slfg::swap_chain_factory(&factory).map(|proxy| {
-                    proxy
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)
-                        .and_then(|s| s.cast::<IDXGISwapChain3>())
+                    let on = |queue: &ID3D12CommandQueue| {
+                        proxy.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                    };
+                    if let Some(own) = crate::present_queue::create_for_streamline(&self.device, graphics) {
+                        match on(own.queue()) {
+                            Ok(swap_chain) => {
+                                streamline_queue = Some(own);
+                                return Ok(swap_chain);
+                            }
+                            Err(e) => tracing::warn!(error = %e, "Streamline: no swap chain on a queue of its own; trying the graphics queue"),
+                        }
+                    }
+                    on(graphics)
                 });
                 match proxied {
                     Some(Ok(swap_chain)) => {
@@ -24456,12 +24554,18 @@ impl Host {
                 refresh_den = refresh.map_or(0, |r| r.den),
                 refresh_hz = format_args!("{:.3}", refresh.map_or(0.0, |r| f64::from(r.num) / f64::from(r.den.max(1)))),
                 present_queue = present_queue.is_some(),
+                streamline_queue = streamline_queue.is_some(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            crate::reshade::attach(
+                &swap_chain,
+                present_queue.as_deref().map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue()),
+            );
             Ok(Presenter {
                 swap_chain,
                 present_queue,
+                streamline_queue,
                 width,
                 height,
                 format,

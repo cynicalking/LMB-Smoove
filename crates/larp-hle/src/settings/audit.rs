@@ -233,7 +233,7 @@ fn collect() -> Audit {
     let view_distance = std::env::var("LARP_LOD_SCALE_DEFAULT").ok().and_then(|v| v.trim().parse::<f32>().ok());
     let runtime = Runtime {
         skip_intro: std::env::var("LARP_SKIP_INTRO").is_ok_and(|value| truthy(&value)),
-        vignette_hooked: larp_gpu::tonemap::vignette_switchable_at_runtime(),
+        vignette_hooked: larp_gpu::vignette::switchable_at_runtime(),
         weather_mode: std::env::var("LARP_WEATHER").unwrap_or_else(|_| "default".to_owned()),
         mip_bias_curve: bias_curve(offset, nvidia).to_owned(),
         mip_bias: (offset >= 0.0).then_some(offset),
@@ -242,8 +242,8 @@ fn collect() -> Audit {
         lod_scale: super::requested_lod_scale(),
         view_distance,
         sync_interval: swapchain.explicit_sync_interval,
-        hdr_peak_nits: larp_gpu::tonemap::explicit_peak_nits(),
-        hdr_paper_white: larp_gpu::tonemap::value(larp_gpu::tonemap::Field::GameNits),
+        hdr_peak_nits: larp_gpu::renodx::explicit_peak_nits(),
+        hdr_paper_white: larp_gpu::renodx::value(larp_gpu::renodx::Field::GameNits),
         rr_raw: larp_gpu::rrraw::state::requested(),
         raw_block: raw_block_counts(&doc),
         frame_rate: settings_facts::frame_rate_facts(),

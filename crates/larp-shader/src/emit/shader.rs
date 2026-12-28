@@ -359,6 +359,10 @@ pub const USER_ZERO: u32 = 0x10a;
 pub const USER_PROMO_DELTAS: u32 = 0x10b;
 /// `RootType::Other` code of the user-data words carrying packed 12-bit `space2` row deltas, two per word.
 pub const USER_PROMO_DELTAS_WIDE: u32 = 0x10c;
+// BEGIN window shader scope
+/// Window lighting. Bits 0..16 hold the night, 17..23 the percentage, 24..31 the distant blend.
+pub const USER_WINDOW_NIGHT: u32 = 0x10d;
+// END window shader scope
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -980,9 +984,9 @@ impl Shader {
         self.m.named_struct(&name, vec![elem_ty])
     }
 
-    /// The handle of the layer's constants, `b13 space50` (the HDR tone mapping's settings,
-    /// larp-gpu `tonemap`: a root CBV the host adds to the pipelines
-    /// of a program translated with [`super::hdr_join`]), made in the entry block.
+    /// The handle of the layer's constants, `b13 space50` (the vignette's switch, larp-gpu `vignette`:
+    /// a root CBV the host adds to the pipelines of a program translated with it,
+    /// [`super::composite::vignette_switched`]), made in the entry block.
     pub fn layer_constants_handle(&mut self) -> V {
         if let Some(h) = self.layer_cbv {
             return h;

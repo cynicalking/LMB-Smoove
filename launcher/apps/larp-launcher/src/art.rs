@@ -167,6 +167,11 @@ pub fn render(roots: &[PathBuf], name: &str, w: u32, h: u32) -> Result<Vec<u8>> 
             break 'search;
         }
     }
+    // Steam's little picture is the launcher's own.
+    if name == "icon" && img.is_none() {
+        let own = image::load_from_memory(include_bytes!("../assets/icon-256.png"))?;
+        img = Some(own.resize_exact(w, h, FilterType::Lanczos3).into_rgba8());
+    }
     let mut out = Cursor::new(Vec::new());
     img.unwrap_or_else(|| dusk(name, w, h))
         .write_to(&mut out, ImageFormat::Png)?;

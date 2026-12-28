@@ -439,8 +439,9 @@ fn fresh_state() {
 fn ceiling(key: &str, raw: f64, title: f64, shadows_held: bool) -> f64 {
     match key {
         "global_illumination_quality" if raw.max(title) >= 3.0 => 2.0,
-        "rt_directional_shadows" if raw.max(title) > 0.0 => 0.0,
-        "rt_local_shadows" | "tree_quality" | "imposter_quality" | "alpha_transmission" => raw.min(title),
+        "rt_directional_shadows" if shadows_held && raw.max(title) > 0.0 => 0.0,
+        "rt_local_shadows" if shadows_held => raw.min(title),
+        "tree_quality" | "imposter_quality" | "alpha_transmission" => raw.min(title),
         "shadow_soft_shadows" if shadows_held && raw.max(title) > 0.0 => 0.0,
         "directional_shadow_quality" if shadows_held && raw.max(title) > 1.0 => 1.0,
         _ => raw,
@@ -459,6 +460,13 @@ const GUARDED: [&str; 8] = [
 ];
 
 const CLAMP_CHILD: &str = "LARP_TEST_CONTRACT_RAW_CLAMPS";
+/// What holds each shadow option, the ray-traced ones by the off value of the switch that freed them.
+const SHADOW_HOLDS: [(&str, &str); 4] = [
+    ("LARP_SOFT_SHADOWS_LOW", "1"),
+    ("LARP_SUN_SHADOWS_MEDIUM", "1"),
+    ("LARP_RT_SUN_ABOVE_LOW", "0"),
+    ("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", "0"),
+];
 const CLAMP_OPT_INS: [&str; 7] = [
     "LARP_RT_GI_ULTRA",
     "LARP_RT_SUN_ABOVE_LOW",
@@ -480,7 +488,7 @@ fn law3_raw_block_writes_never_bypass_the_guarded_clamps() {
                 child.env_remove(var);
             }
             if held {
-                child.env("LARP_SOFT_SHADOWS_LOW", "1").env("LARP_SUN_SHADOWS_MEDIUM", "1");
+                child.envs(SHADOW_HOLDS);
             }
             assert!(child.status().unwrap().success(), "shadows held: {held}");
         }
@@ -529,7 +537,7 @@ fn law3_saved_ultra_rt_rows_never_bypass_the_guards_either() {
                 child.env_remove(var);
             }
             if held {
-                child.env("LARP_SOFT_SHADOWS_LOW", "1").env("LARP_SUN_SHADOWS_MEDIUM", "1");
+                child.envs(SHADOW_HOLDS);
             }
             assert!(child.status().unwrap().success(), "shadows held: {held}");
         }

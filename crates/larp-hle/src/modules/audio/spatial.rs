@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem::{ManuallyDrop, offset_of};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -17,6 +18,9 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::{Com::StructuredStorage::PROPVARIANT, Variant::VT_BLOB};
 use windows::core::{GUID, Interface};
+
+#[path = "tone.rs"]
+mod tone;
 
 use super::{E_FAIL, Hook, Obj, release, table};
 use crate::modules::audio::telemetry;
@@ -58,6 +62,7 @@ static STREAM_OBJECT: Hook = Hook::new();
 static OBJECT_BUFFER: Hook = Hook::new();
 
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const WAVE_FORMAT_FLOAT: u16 = 3;
 const SPEAKER_51_BACK_MASK: u32 = 0x3F;
 const AUDIO_OBJECT_SIDE_LEFT: i32 = 0x20;
 const AUDIO_OBJECT_SIDE_RIGHT: i32 = 0x40;
@@ -180,6 +185,35 @@ static ENDPOINT_RATE: Mutex<RecentRates> = RecentRates::new();
 static ENDPOINT_IS_51_BACK: Mutex<RecentFlags> = RecentFlags::new();
 static STREAM_RATE: Mutex<RecentRates> = RecentRates::new();
 static RELABELED_STREAMS: Mutex<RecentFlags> = RecentFlags::new();
+/// The streams whose speakers get the tone of `LARP_SOUND_TONE`: those with speakers all around for a spatial format.
+static TONED_STREAMS: Mutex<RecentFlags> = RecentFlags::new();
+const TONED_SPEAKERS: u32 = 12;
+/// How many streams were opened: a new one may get the address of one that is gone.
+static OPENED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the title's buffers are looked at before they go to Windows.
+fn buffers_wanted() -> bool {
+    pcm_enabled() || tone::strength().is_some()
+}
+/// How many moving objects the device offers that the title last asked for its spatial client: above 0 only while a
+/// spatial format (DTS Headphone:X, Dolby Atmos, Windows Sonic) is switched on for it.
+static OBJECTS: AtomicU32 = AtomicU32::new(0);
+const MAX_OBJECTS_OFFERED: usize =
+    offset_of!(ISpatialAudioClient_Vtbl, GetMaxDynamicObjectCount) / size_of::<usize>();
+type MaxObjects = unsafe extern "system" fn(Obj, *mut u32) -> i32;
+
+/// [`OBJECTS`].
+pub(super) fn objects_offered() -> u32 {
+    OBJECTS.load(Ordering::Acquire)
+}
+
+/// What `client`, a live ISpatialAudioClient, says of them (0: nothing).
+unsafe fn ask_objects(client: Obj) -> u32 {
+    let mut count = 0;
+    // SAFETY: the interface's own method, by its place in the method table; the count is ours.
+    let hr = unsafe { std::mem::transmute::<usize, MaxObjects>(*table(client).add(MAX_OBJECTS_OFFERED))(client, &mut count) };
+    if hr >= 0 { count } else { 0 }
+}
 
 pub(super) fn install(device: Obj) -> bool {
     // SAFETY: the probe passes its live IMMDevice.
@@ -209,6 +243,7 @@ unsafe extern "system" fn activate(
             && !out.is_null()
             && !(*out).is_null()
         {
+            OBJECTS.store(ask_objects(*out), Ordering::Release);
             let info = endpoint_info(original, this, context);
             ENDPOINT_RATE
                 .lock()
@@ -429,7 +464,7 @@ unsafe extern "system" fn activate_stream(
             let end_hooked = STREAM_END.install(table(*out), END, end as End as usize);
             let observed =
                 end_hooked && STREAM_BEGIN.install(table(*out), BEGIN, begin as Begin as usize);
-            let need_object_hook = relabeled || (observed && pcm_enabled());
+            let need_object_hook = relabeled || (observed && buffers_wanted());
             let object_hooked = need_object_hook
                 && STREAM_OBJECT.install(
                     table(*out),
@@ -440,6 +475,20 @@ unsafe extern "system" fn activate_stream(
                 tracing::warn!("audio spatial stream: 5.1 Side->Back ActivateSpatialAudioObject hook unavailable");
             }
             let pcm_observed = observed && pcm_enabled() && object_hooked;
+            let toned = tone::strength().is_some()
+                && observed
+                && object_hooked
+                && objects_offered() > 0
+                && format.static_objects >= TONED_SPEAKERS
+                && (format.channels, format.bits, format.tag) == (1, 32, WAVE_FORMAT_FLOAT);
+            TONED_STREAMS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set(*out, toned);
+            OPENED.fetch_add(1, Ordering::AcqRel);
+            if let Some(strength) = tone::strength() {
+                tracing::info!(toned, strength, "sound: the tone of DTS Headphone:X evened out (LARP_SOUND_TONE=off leaves it)");
+            }
             tracing::info!(
                 stream_rate = format.rate,
                 endpoint_rate,
@@ -475,7 +524,7 @@ unsafe extern "system" fn activate_object(this: Obj, kind: i32, out: *mut Obj) -
         let effective_kind = remap_object_kind_for_51_back(kind, relabeled);
         let hr = original(this, effective_kind, out);
         if hr >= 0
-            && pcm_enabled()
+            && buffers_wanted()
             && !out.is_null()
             && !(*out).is_null()
             && !OBJECT_BUFFER.install(table(*out), GET_BUFFER, get_buffer as GetBuffer as usize)
@@ -488,7 +537,7 @@ unsafe extern "system" fn activate_object(this: Obj, kind: i32, out: *mut Obj) -
 
 struct ObjectBuffer {
     object: Obj,
-    data: *const u8,
+    data: *mut u8,
     len: usize,
 }
 
@@ -600,7 +649,7 @@ unsafe extern "system" fn begin(this: Obj, available: *mut u32, frames: *mut u32
     if frames == 0 {
         telemetry::SPATIAL_ZERO_FRAMES.hit();
     }
-    if pcm_enabled() {
+    if buffers_wanted() {
         let next = PcmUpdate {
             stream: this,
             buffers: [const { None }; MAX_OBJECTS],
@@ -639,8 +688,51 @@ unsafe extern "system" fn begin(this: Obj, available: *mut u32, frames: *mut u32
     hr
 }
 
+thread_local! {
+    /// The stream this thread last looked at (address and [`OPENED`]), whether it is one to even out, and each
+    /// speaker's filters.
+    static TONES: RefCell<((usize, u32), bool, Vec<(usize, tone::Tone)>)> = const { RefCell::new(((0, 0), false, Vec::new())) };
+}
+
+/// Changes the tone of the speakers' samples of this pass, if `stream` is one to.
+///
+/// # Safety
+/// Between the title's last write into the pass's buffers and End.
+unsafe fn even_out(stream: Obj, update: &PcmUpdate) {
+    let Some(strength) = tone::strength() else { return };
+    TONES.with(|cell| {
+        let (known, toned, tones) = &mut *cell.borrow_mut();
+        let now = (stream as usize, OPENED.load(Ordering::Acquire));
+        if *known != now {
+            *known = now;
+            *toned = TONED_STREAMS.lock().unwrap_or_else(|e| e.into_inner()).get(stream);
+            tones.clear();
+        }
+        if !*toned {
+            return;
+        }
+        for buffer in update.buffers.iter().flatten() {
+            let id = buffer.object as usize;
+            let at = match tones.iter().position(|(object, _)| *object == id) {
+                Some(at) => at,
+                None => {
+                    let rate = STREAM_RATE.lock().unwrap_or_else(|e| e.into_inner()).get(stream);
+                    let Some(new) = tone::Tone::new(rate, strength).filter(|_| tones.len() < MAX_OBJECTS) else { continue };
+                    tones.push((id, new));
+                    tones.len() - 1
+                }
+            };
+            if buffer.data.cast::<f32>().is_aligned() {
+                // SAFETY: GetBuffer gave this range for writing until End; its samples are 32-bit floats (looked at
+                // when the stream opened), and any bits are one.
+                tones[at].1.apply(unsafe { std::slice::from_raw_parts_mut(buffer.data.cast::<f32>(), buffer.len / 4) });
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn end(this: Obj) -> i32 {
-    let pcm = if pcm_enabled() {
+    let pcm = if buffers_wanted() {
         PCM_UPDATE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.as_ref().is_some_and(|cycle| cycle.stream == this) {
@@ -656,7 +748,7 @@ unsafe extern "system" fn end(this: Obj) -> i32 {
     // application writes in this opt-in diagnostic, before calling End.
     let zero = pcm
         .as_ref()
-        .filter(|update| !update.incomplete && update.buffers[0].is_some())
+        .filter(|update| pcm_enabled() && !update.incomplete && update.buffers[0].is_some())
         .map(|update| {
             update.buffers.iter().flatten().all(|buffer| {
                 // SAFETY: this is the active pass, and GetBuffer supplied this
@@ -666,6 +758,10 @@ unsafe extern "system" fn end(this: Obj) -> i32 {
                     .all(|&byte| byte == 0)
             })
         });
+    if let Some(update) = &pcm {
+        // SAFETY: as above; the title has written what it writes in this pass.
+        unsafe { even_out(this, update) };
+    }
     // SAFETY: this hook is installed only on the base render stream end slot.
     let hr = unsafe {
         let Some(address) = STREAM_END.original(table(this)) else {

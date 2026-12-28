@@ -37,7 +37,6 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::TouchpadMap => Some(&Canon { section: "controls", key: "ds_touchpad_map", tokens: &["off", "on"] }),
         SettingId::PadFirstPerson => Some(&Canon { section: "controls", key: "pad_first_person", tokens: &["off", "square_dpad_down", "stick_clicks", "steam_grip"] }),
         SettingId::WindowMode => Some(&Canon { section: "display", key: "window_mode", tokens: &["borderless", "fullscreen", "windowed"] }),
-        SettingId::HdrBrightness => Some(&Canon { section: "display", key: "hdr_brightness", tokens: &["0.5", "0.55", "0.6", "0.65", "0.7", "0.75", "0.8", "0.85", "0.9", "0.95", "1", "1.05", "1.1", "1.15", "1.2", "1.25", "1.3", "1.35", "1.4", "1.45", "1.5", "1.55", "1.6", "1.65", "1.7", "1.75", "1.8", "1.85", "1.9", "1.95", "2", "0.25", "2.5", "3", "4"] }),
         SettingId::SharpenMode => Some(&Canon { section: "graphics", key: "sharpen_mode", tokens: &["nis", "cas"] }),
         SettingId::DsTriggers => Some(&Canon { section: "controls", key: "ds_triggers", tokens: &["off", "on"] }),
         SettingId::DsHaptics => Some(&Canon { section: "controls", key: "ds_haptics", tokens: &["off", "on"] }),
@@ -52,7 +51,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::FirstPersonFov => Some(&Canon { section: "controls", key: "first_person_fov", tokens: &["0", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120"] }),
         SettingId::MixedInput => Some(&Canon { section: "controls", key: "mixed_input", tokens: &["off", "on"] }),
         SettingId::FgCamera => Some(&Canon { section: "graphics", key: "fg_camera", tokens: &["projection", "synced", "real"] }),
-        SettingId::StreamlineFg => Some(&Canon { section: "graphics", key: "fg_backend", tokens: &["auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess", "mvfg"] }),
+        SettingId::StreamlineFg => Some(&Canon { section: "graphics", key: "fg_backend", tokens: &["auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "mvfg"] }),
         SettingId::TextureBias => Some(&Canon { section: "graphics", key: "texture_bias", tokens: &["auto", "0", "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2"] }),
         SettingId::ViewDistance => Some(&Canon { section: "graphics", key: "view_distance", tokens: &["0.75", "1", "1.25", "1.5"] }),
         SettingId::SoftShadows => Some(&Canon { section: "graphics", key: "soft_shadows", tokens: &["default", "low", "medium", "high", "ultra"] }),
@@ -77,7 +76,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::SyncInterval => Some(&Canon { section: "display", key: "sync_interval", tokens: &["0", "1", "2", "3", "4"] }),
         SettingId::BackgroundFps => Some(&Canon { section: "display", key: "background_fps", tokens: &["0", "10", "15", "20", "30", "40", "45", "60", "90", "120", "144", "165", "240"] }),
         SettingId::HdrAuto => Some(&Canon { section: "display", key: "hdr_auto", tokens: &["off", "on"] }),
-        SettingId::HdrTonemap => Some(&Canon { section: "display", key: "hdr_tonemap", tokens: &["vanilla", "off", "renodrt", "renodx", "psychov", "aces", "dice", "reinhard"] }),
+        SettingId::HdrTonemap => Some(&Canon { section: "display", key: "hdr_tonemap", tokens: &["off", "vanilla", "vanilla_plus", "photopic_drt", "psychov", "sdr"] }),
         SettingId::DsHapticsGain => Some(&Canon { section: "controls", key: "ds_haptics_gain", tokens: &["-12", "-11", "-10", "-9", "-8", "-7", "-6", "-5", "-4", "-3", "-2", "-1", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"] }),
         SettingId::DsTriggerStrength => Some(&Canon { section: "controls", key: "ds_trigger_strength", tokens: &["0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95", "100"] }),
         SettingId::DsTriggerRumble => Some(&Canon { section: "controls", key: "ds_trigger_rumble", tokens: &["off", "on"] }),
@@ -172,7 +171,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::RawManualMipBias => Some(&Canon { section: "raw_block", key: "manual_mip_bias", tokens: &["", "-2", "-1", "-0.5", "0", "0.5", "1"] }),
         SettingId::MotionBlurScale => Some(&Canon { section: "graphics", key: "motion_blur_scale", tokens: &["0.25", "0.5", "0.75", "1", "1.5", "2"] }),
         SettingId::RrRaw => Some(&Canon { section: "graphics", key: "rr_raw", tokens: &["off", "on"] }),
-        SettingId::GraphicsPreset => Some(&Canon { section: "meta", key: "profile", tokens: &["custom", "ps5_pro", "series_x", "series_s", "low_spec_8gb", "high_end_pc", "", "", "", ""] }),
+        SettingId::GraphicsPreset => Some(&Canon { section: "meta", key: "profile", tokens: &["custom", "ps5_pro", "ps5_pro_lite", "series_x", "series_s", "low_spec_8gb", "high_end_pc", "", "", "", ""] }),
         _ => None,
     }
 }
@@ -187,12 +186,15 @@ mod tests {
     use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
 
     const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
-    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
+    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 8] = [
         SettingId::LookSensitivity,
         SettingId::InvertY,
         SettingId::WheelInvert,
         SettingId::VehicleAutoCenter,
         SettingId::RawTweaks,
+        SettingId::RrFireflyClamp,
+        SettingId::LocalBubbleScale,
+        SettingId::CsmLambda,
     ];
 
     fn takes(when: Core) -> When {
@@ -344,7 +346,9 @@ mod tests {
                 SearchHit::Setting(def) => (def.section, def.key),
                 SearchHit::RawBlock(raw) => ("raw_block", raw.key),
             };
-            if NOT_A_ROW_OF_ITS_OWN.contains(&(section, key)) {
+            // (A field nothing in the title reads has no row either.)
+            let unread = larp_settings_core::guide::of(key).is_some_and(|guide| guide.state == larp_settings_core::guide::State::NoEffect);
+            if unread || NOT_A_ROW_OF_ITS_OWN.contains(&(section, key)) {
                 continue;
             }
             assert!(

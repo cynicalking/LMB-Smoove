@@ -20,20 +20,24 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
+use crate::rrraw::guides::kept_finish;
+
 /// A side of the square of pixels a thread group decodes.
 const GROUP: u32 = 8;
 /// Descriptor heaps in turn: one per evaluation, none rewritten while a
 /// frame in flight may still read it.
 const HEAPS: usize = 16;
-/// Views in a heap: the three targets, the hit distance snapshot and the depth, then the four outputs.
-const VIEWS: u32 = 9;
+/// What the pass reads: the three targets, the hit distance snapshot, the depth and the kept finish.
+const SRVS: usize = 6;
+/// Views in a heap: those, then the four outputs.
+const VIEWS: u32 = SRVS as u32 + 4;
 
 /// The state the outputs are in between passes and when handed over.
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))";
+const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=4))";
 
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
@@ -41,13 +45,15 @@ cbuffer Constants : register(b0)
     uint width;
     uint height;
     // bit 0: hit distance snapshot bound; bit 1: depth inverted (1 near); bit 2: depth bound;
-    // bits 3..4: hit filter mode (0 = bilateral3, 1 = nearest, 2 = legacy)
+    // bits 3..4: hit filter mode (0 = bilateral3, 1 = nearest, 2 = legacy);
+    // bit 7: the title's wet films and clear coats bound
     uint flags;
     float near_plane;
     float far_plane;
     uint hit_width;
     uint hit_height;
-    uint padding;
+    // How much of the normals' disagreement the roughness and normal guides take, 0 (none) to 1.
+    float toksvig_strength;
     float3 camera_right;
     float projection_x;
     float3 camera_up;
@@ -63,6 +69,9 @@ RWTexture2D<float4> specular_out : register(u2);
 // The reflections' hit distance (`crate::rrhit`): active guide size (half at GI-High, full at GI-Ultra), signed metres in red.
 Texture2D<float4> hit_in : register(t3);
 Texture2D<float> depth_in : register(t4);
+// The title's wet films and clear coats (`crate::rrraw::guides::kept_finish`): the packed normal in red, green and
+// blue, a mark and the roughness in alpha. Marked 1, and only so, it is this frame's. No normal: no film.
+Texture2D<float4> finish_in : register(t5);
 RWTexture2D<float> hit_distance_out : register(u3);
 
 float linear_depth(float d)
@@ -110,6 +119,86 @@ float3 environment_brdf(float3 f0, float alpha, float n_dot_v)
     return f0 * max(0.0, scale) + max(0.0, bias);
 }
 
+// Toward the middle of a pixel, one along the view: a surface `z` away is at z times it.
+float3 eye_ray(int2 p)
+{
+    float2 ndc = ((float2(p) + 0.5) / float2(width, height) * 2.0 - 1.0) * float2(1.0, -1.0);
+    return ndc.x / projection_x * camera_right + ndc.y / projection_y * camera_up + camera_forward;
+}
+
+// The film of water or the lacquer over a pixel's material that the title's reflections come from this
+// frame: its normal, and its roughness in alpha. Zero where there is none.
+float4 finish_at(int2 p)
+{
+    float4 texel = finish_in.Load(int3(p, 0));
+    uint bits = (uint)round(saturate(texel.a) * 255.0);
+    float4 finish = 0.0;
+    [branch] if ((bits >> 6) == 1u && any(texel.rgb))
+        finish = float4(oct24(float4(0.0, texel.rgb)), float(bits & 63u) / 63.0);
+    return finish;
+}
+
+// Bumps smaller than a pixel turn a smooth surface into sparks: where the normals around a pixel of one
+// surface disagree, the lobe that covers them all is wider than the material's (Toksvig). This raises the
+// roughness guide, and turns the normal guide to their mean, by that much and never lowers it; it fades out
+// from a roughness of 0.45 to 0.65. The filter is larp-huang 0.60.5's (dlssrr.rs, plane-aware), by way of
+// Fidelity 1.7.2 and Suspect 2.2.1, GPL-3.0-or-later. The specular albedo and the hit distance keep
+// the material's own values. A `finished` pixel has a film or a lacquer: its neighbours' count, and not the
+// material below them.
+void toksvig(int2 p, float z, bool finished, inout float3 n, inout float roughness)
+{
+    static const int2 around[8] = {
+        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1), int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+    };
+    float3 ray = eye_ray(p);
+    float3 centre = z * ray;
+    float tolerance = max(0.025, 0.015 * z);
+    // Differences from the centre's normal, whose own weight is two.
+    float3 delta_n = 0.0;
+    float total = 2.0;
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        int2 q = p + around[i];
+        if (any(q < 0) || q.x >= int(width) || q.y >= int(height))
+            continue;
+        float other_z = linear_depth(depth_in.Load(int3(q, 0)));
+        float4 other_t = normals_in.Load(int3(q, 0));
+        if (!(other_z > 0.0) || !all(isfinite(other_t)) || !any(other_t))
+            continue;
+        // How far it is from the surface's plane, not in depth: at a grazing angle two pixels of one road
+        // are far apart along the view.
+        float3 other = other_z * eye_ray(q);
+        float on_plane = saturate(1.0 - abs(dot(n, other - centre)) / tolerance);
+        float3 normal = oct24(other_t);
+        float other_roughness = saturate(1.0 - other_t.x);
+        [branch] if (finished)
+        {
+            float4 finish = finish_at(q);
+            if (!any(finish))
+                continue;
+            normal = finish.xyz;
+            other_roughness = finish.w;
+        }
+        float facing = saturate((dot(n, normal) - 0.72) / 0.28);
+        // Another finish is another material, though it lies flat beside this one.
+        float material = saturate((0.25 - abs(other_roughness - roughness)) / 0.18);
+        float weight = on_plane * facing * material * (i < 4u ? 1.0 : 0.70710678);
+        delta_n += weight * (normal - n);
+        total += weight;
+    }
+    if (!any(delta_n != 0.0))
+        return;
+    float3 mean = n + delta_n / total;
+    float len = length(mean);
+    float3 axis = mean / max(len, 1e-4);
+    float variance = saturate((1.0 - len) / max(len, 0.25));
+    float broadened = sqrt(saturate(roughness * roughness + 0.15 * max(variance - 0.01, 0.0)));
+    float grazing = saturate((0.85 - abs(dot(axis, normalize(ray)))) / 0.55);
+    float amount = toksvig_strength * saturate((0.65 - roughness) / 0.20) * max(0.96 * grazing, 0.85 * saturate(14.0 * variance));
+    n = normalize(lerp(n, axis, amount));
+    roughness = lerp(roughness, max(roughness, broadened), amount);
+}
+
 [RootSignature(LARP_RR_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_rr_decode(uint3 id : SV_DispatchThreadID)
@@ -138,13 +227,31 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
         t = float4(0.0, 0.0, 8.0 / 255.0, 128.0 / 255.0); // Rough surface, normal near +Z.
     float3 normal = oct24(t);
     float rough = saturate(1.0 - t.x); // Red holds smoothness.
-    normal_roughness_out[id.xy] = float4(normal, rough);
+    // A wet film or a clear coat is what reflects, not the rough material below it, which is all that the
+    // G-buffer holds: the title's own rays leave from it. `normal` stays the material's, to tell the
+    // surfaces around a pixel apart below.
+    float3 top = normal;
+    bool finished = false;
+    [branch] if ((flags & 128u) != 0u)
+    {
+        float4 finish = finish_at(int2(id.xy));
+        if (any(finish))
+        {
+            finished = true;
+            top = finish.xyz;
+            rough = finish.w;
+        }
+    }
+    float3 guide_normal = top;
+    float guide_rough = rough;
+    [branch] if (toksvig_strength > 0.0 && with_depth && rough < 0.65)
+        toksvig(int2(id.xy), linear_depth(depth_in[id.xy]), finished, guide_normal, guide_rough);
+    normal_roughness_out[id.xy] = float4(guide_normal, guide_rough);
     s = saturate(float3(valid_sample(s.x, 0.0), valid_sample(s.y, 0.0), valid_sample(s.z, 0.0)));
     float3 squared = s * s;
     float3 f0 = squared * (2.0 - squared);
-    float2 ndc = ((float2(id.xy) + 0.5) / float2(width, height) * 2.0 - 1.0) * float2(1.0, -1.0);
-    float3 ray = normalize(ndc.x / projection_x * camera_right + ndc.y / projection_y * camera_up + camera_forward);
-    specular_out[id.xy] = float4(environment_brdf(f0, rough * rough, dot(normal, -ray)), 1.0);
+    float3 ray = normalize(eye_ray(int2(id.xy)));
+    specular_out[id.xy] = float4(environment_brdf(f0, rough * rough, dot(top, -ray)), 1.0);
 
     // Specular hit distance (`DLSSD.SpecularHitDistance`, `LARP_RR_HIT_FILTER`):
     //   0 = bilateral3 (default): 3x3 center-weighted linear filter stopped on BOTH depth (<= max(4%, 0.08 m))
@@ -323,6 +430,30 @@ pub fn hit_filter_name(mode: HitFilter) -> &'static str {
     }
 }
 
+/// `LARP_RR_TOKSVIG`: how much of the disagreement of the normals around a pixel the roughness guide takes, all of it
+/// unless told; `0` none.
+fn toksvig_strength() -> f32 {
+    static STRENGTH: OnceLock<f32> = OnceLock::new();
+    *STRENGTH.get_or_init(|| {
+        let strength = parse_strength(std::env::var("LARP_RR_TOKSVIG").ok().as_deref());
+        tracing::info!(strength, "DLSS Ray Reconstruction: bumps smaller than a pixel raise the roughness guide (LARP_RR_TOKSVIG)");
+        strength
+    })
+}
+
+/// A switch that is on unless it is told off.
+pub(crate) fn parse_on(raw: Option<&str>) -> bool {
+    !matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// A part from 0 to 1, all of it unless told: a number out of that or none is all of it, and "off" none.
+fn parse_strength(raw: Option<&str>) -> f32 {
+    if !parse_on(raw) {
+        return 0.0;
+    }
+    raw.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| (0.0..=1.0).contains(v)).unwrap_or(1.0)
+}
+
 fn source() -> String {
     format!("#define LARP_RR_ROOT \"{ROOT}\"\n{SOURCE}")
 }
@@ -352,6 +483,7 @@ fn pass() -> Option<&'static Pass> {
             .name("larp-rr-decode-compile".into())
             .spawn(|| {
                 let _ = MADE.set(make());
+                kept_finish::prepare();
             });
         if spawned.is_err() {
             let _ = MADE.set(None);
@@ -640,7 +772,8 @@ fn view_format(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
 /// specular targets, in a state a compute shader reads) into `list` for a
 /// `size` scene. Leaves the list's heaps, root signature and pipeline
 /// changed: the caller restores the title's state. The outputs are in
-/// [`READ`] and held by `list`.
+/// [`READ`] and held by `list`. `finish` is of the scene's size, and wiped
+/// once it was read.
 pub(crate) fn record(
     list: &crate::host::HostList,
     inputs: [&ID3D12Resource; 3],
@@ -650,6 +783,7 @@ pub(crate) fn record(
     planes: [f32; 2],
     depth_inverted: bool,
     camera: &[[[f32; 4]; 4]; 2],
+    finish: Option<&ID3D12Resource>,
 ) -> Result<(Arc<Outputs>, bool), RecordError> {
     let pass = pass().ok_or_else(|| {
         if failed() {
@@ -722,11 +856,54 @@ pub(crate) fn record(
         }
         depth_view_format(desc.Format)
     });
-    let depth = depth.filter(|_| depth_format.is_some());
-    let flags = u32::from(has_hit)
+    // What cannot be wiped behind this decode is not shown in it: a later one would show it too.
+    let finish = finish.and_then(|finish| Some((finish, kept_finish::wipe(finish, size).ok()?)));
+    let reads = Reads {
+        targets: inputs,
+        albedo_srgb,
+        hit: hit.as_ref().map(|h| (&h.texture, h.format)),
+        depth: depth.zip(depth_format),
+        finish: finish.as_ref().map(|(finish, _)| *finish),
+    };
+    let words = constants(size, planes, depth_inverted, hit_size, hit_filter(), camera, toksvig_strength(), &reads);
+    // SAFETY: an open list, and a heap no frame in flight reads (taken in turn).
+    unsafe { encode(device, &list.list, pass, &heap, &reads, &outputs, &words) };
+    list.hold(Box::new(outputs.clone()));
+    if let Some(hit) = hit {
+        list.keep(&hit.texture);
+    }
+    if let Some((_, wipe)) = finish {
+        wipe.record(list);
+    }
+    Ok((outputs, has_hit))
+}
+
+/// What the pass reads: host textures in a state a compute shader reads, the optional ones with the
+/// format to view them in.
+struct Reads<'a> {
+    targets: [&'a ID3D12Resource; 3],
+    albedo_srgb: bool,
+    hit: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
+    depth: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
+    finish: Option<&'a ID3D12Resource>,
+}
+
+/// The shader's constants, in its order.
+fn constants(
+    size: [u32; 2],
+    planes: [f32; 2],
+    depth_inverted: bool,
+    hit_size: [u32; 2],
+    filter: HitFilter,
+    camera: &[[[f32; 4]; 4]; 2],
+    toksvig: f32,
+    reads: &Reads<'_>,
+) -> [u32; 20] {
+    let flags = u32::from(reads.hit.is_some())
         | (u32::from(depth_inverted) << 1)
-        | (u32::from(depth.is_some()) << 2)
-        | ((hit_filter() as u32) << 3);
+        | (u32::from(reads.depth.is_some()) << 2)
+        | ((filter as u32) << 3)
+        | (u32::from(reads.finish.is_some()) << 7);
     let mut words = [0; 20];
     words[..7].copy_from_slice(&[
         size[0],
@@ -737,16 +914,32 @@ pub(crate) fn record(
         hit_size[0],
         hit_size[1],
     ]);
+    words[7] = toksvig.to_bits();
     words[8..].copy_from_slice(&camera_constants(camera));
+    words
+}
+
+/// Writes the views into `heap` and records the dispatch.
+///
+/// # Safety
+/// `l` is open, and no list still to run reads `heap`.
+unsafe fn encode(
+    device: &ID3D12Device,
+    l: &ID3D12GraphicsCommandList,
+    pass: &Pass,
+    heap: &ID3D12DescriptorHeap,
+    reads: &Reads<'_>,
+    outputs: &Outputs,
+    words: &[u32; 20],
+) {
+    let size = [words[0], words[1]];
     let outs = [
         &outputs.albedo,
         &outputs.normal_roughness,
         &outputs.specular,
         &outputs.hit_distance,
     ];
-    let l = &list.list;
-    // SAFETY: an open list; views of live textures in a heap no frame in
-    // flight reads (taken in turn); the outputs go from READ to unordered
+    // SAFETY: views of live textures; the outputs go from READ to unordered
     // access and back around the dispatch.
     unsafe {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -755,9 +948,9 @@ pub(crate) fn record(
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: cpu.ptr + i * step,
         };
-        for (i, input) in inputs.iter().enumerate() {
+        for (i, input) in reads.targets.iter().enumerate() {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: view_format(input.GetDesc().Format, i == 0 && albedo_srgb),
+                Format: view_format(input.GetDesc().Format, i == 0 && reads.albedo_srgb),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -769,16 +962,21 @@ pub(crate) fn record(
             };
             device.CreateShaderResourceView(Some(*input), Some(&desc), at(i));
         }
-        // t3 the hit distance snapshot, t4 the depth (null views when absent: they read zero).
+        // t3 the hit distance snapshot, t4 the depth, t5 the finish (null views when absent: they read zero).
         let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: format,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
         };
-        let hit_fmt = hit.as_ref().map_or(DXGI_FORMAT_R16G16B16A16_FLOAT, |h| h.format);
-        device.CreateShaderResourceView(hit.as_ref().map(|h| &h.texture), Some(&srv(hit_fmt)), at(3));
-        device.CreateShaderResourceView(depth, Some(&srv(depth_format.unwrap_or(DXGI_FORMAT_R32_FLOAT))), at(4));
+        for (slot, read, absent) in [
+            (3, reads.hit, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (4, reads.depth, DXGI_FORMAT_R32_FLOAT),
+            (5, reads.finish.map(|finish| (finish, kept_finish::SURFACE)), kept_finish::SURFACE),
+        ] {
+            let format = read.map_or(absent, |(_, format)| format);
+            device.CreateShaderResourceView(read.map(|(texture, _)| texture), Some(&srv(format)), at(slot));
+        }
         for (i, out) in outs.iter().enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: if i == 3 { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT },
@@ -794,7 +992,7 @@ pub(crate) fn record(
                 Some(*out),
                 None::<&ID3D12Resource>,
                 Some(&desc),
-                at(5 + i),
+                at(SRVS + i),
             );
         }
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -807,11 +1005,6 @@ pub(crate) fn record(
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, uav, READ)));
     }
-    list.hold(Box::new(outputs.clone()));
-    if let Some(hit) = hit {
-        list.keep(&hit.texture);
-    }
-    Ok((outputs, has_hit))
 }
 
 /// The rotation of the row-vector world-to-view matrix is orthonormal.
@@ -1083,6 +1276,253 @@ mod tests {
         sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
     }
 
+    /// A G-buffer as the title writes one, before a camera at the origin that looks along +Z with +X to
+    /// its right and +Y up.
+    struct Scene {
+        size: [u32; 2],
+        albedo: Vec<[u8; 4]>,
+        normals: Vec<[u8; 4]>,
+        specular: Vec<[u8; 4]>,
+        hit: Vec<f32>,
+        depth: Vec<f32>,
+        /// The kept finish.
+        finish: Option<Vec<[u8; 4]>>,
+    }
+
+    /// The four guides, a value a pixel.
+    struct Decoded {
+        albedo: Vec<[f32; 4]>,
+        normal_roughness: Vec<[f32; 4]>,
+        specular: Vec<[f32; 4]>,
+        hit: Vec<f32>,
+    }
+
+    impl Decoded {
+        /// All of one pixel, to compare pixels whole.
+        fn pixel(&self, at: usize) -> ([f32; 4], [f32; 4], [f32; 4], f32) {
+            (self.albedo[at], self.normal_roughness[at], self.specular[at], self.hit[at])
+        }
+    }
+
+    const PLANES: [f32; 2] = [0.1, 1000.0];
+    const CAMERA: [[[f32; 4]; 4]; 2] =
+        [[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]; 2];
+
+    /// The inverted depth of a surface `z` metres away along the view.
+    fn depth_at(z: f32) -> f32 {
+        let [near, far] = PLANES;
+        (near * far / z - near) / (far - near)
+    }
+
+    /// The title's normal target: smoothness, then the octahedral normal's bytes.
+    fn gloss_normal(roughness: f32, normal: [f32; 3]) -> [u8; 4] {
+        let mut texel = title_oct24(normal);
+        texel[0] = 1.0 - roughness;
+        texel.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+
+    impl Scene {
+        /// A grey wall across the view, `z` metres away, that reflects something 12 m further.
+        fn wall(size: [u32; 2], z: f32, roughness: f32) -> Self {
+            let pixels = (size[0] * size[1]) as usize;
+            Self {
+                size,
+                albedo: vec![[128, 128, 128, 255]; pixels],
+                normals: vec![gloss_normal(roughness, [0.0, 0.0, -1.0]); pixels],
+                specular: vec![[128, 128, 128, 255]; pixels],
+                hit: vec![12.0; pixels],
+                depth: vec![depth_at(z); pixels],
+                finish: None,
+            }
+        }
+
+        /// Through the pass's own recorder on the card, once for each of `cases`.
+        fn decode(&self, cases: &[f32]) -> Vec<Decoded> {
+            use crate::rrraw::energy::tests::{Fixture, bytes_u16, bytes_u32};
+            let mut f = Fixture::new();
+            let pass = make_for_device(&f.device).expect("the decode pass");
+            let colour = |f: &mut Fixture, texels: &[[u8; 4]]| {
+                f.texture(self.size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &texels.concat(), READ, false)
+            };
+            let targets = [&self.albedo, &self.normals, &self.specular].map(|texels| colour(&mut f, texels));
+            let hit: Vec<u16> = self.hit.iter().flat_map(|&d| [f32_to_f16(d), 0, 0, 0]).collect();
+            let hit = f.texture(self.size, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &bytes_u16(hit), READ, false);
+            let depth = bytes_u32(self.depth.iter().map(|d| d.to_bits()));
+            let depth = f.texture(self.size, DXGI_FORMAT_R32_FLOAT, 4, &depth, READ, false);
+            let finish = self.finish.as_ref().map(|texels| colour(&mut f, texels));
+            let reads = Reads {
+                targets: targets.each_ref(),
+                albedo_srgb: false,
+                hit: Some((&hit, DXGI_FORMAT_R16G16B16A16_FLOAT)),
+                depth: Some((&depth, DXGI_FORMAT_R32_FLOAT)),
+                finish: finish.as_ref(),
+            };
+            let mut kept = Vec::new();
+            let read: Vec<_> = cases
+                .iter()
+                .map(|&toksvig| {
+                    let made = |format| output_as(&f.device, self.size, format).unwrap();
+                    let outputs = Outputs {
+                        albedo: made(DXGI_FORMAT_R16G16B16A16_FLOAT),
+                        normal_roughness: made(DXGI_FORMAT_R16G16B16A16_FLOAT),
+                        specular: made(DXGI_FORMAT_R16G16B16A16_FLOAT),
+                        hit_distance: made(DXGI_FORMAT_R16_FLOAT),
+                    };
+                    let words = constants(self.size, PLANES, true, self.size, HitFilter::Bilateral3, &CAMERA, toksvig, &reads);
+                    // SAFETY: the fixture's open list; a heap of this dispatch's own, kept until it ran.
+                    let heap = unsafe {
+                        let heap = f.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: VIEWS,
+                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                            NodeMask: 0,
+                        });
+                        let heap = heap.unwrap();
+                        encode(&f.device, &f.list, &pass, &heap, &reads, &outputs, &words);
+                        heap
+                    };
+                    let read = [&outputs.albedo, &outputs.normal_roughness, &outputs.specular].map(|o| f.read(o, 8, READ));
+                    let hit = f.read(&outputs.hit_distance, 2, READ);
+                    kept.push((outputs, heap));
+                    (read, hit)
+                })
+                .collect();
+            f.run();
+            let values = |words: Vec<u16>| words.into_iter().map(f16_to_f32).collect::<Vec<_>>();
+            read.into_iter()
+                .map(|(targets, hit)| {
+                    let [albedo, normal_roughness, specular] = targets
+                        .map(|target| values(target.u16_words()).chunks_exact(4).map(|c| c.try_into().unwrap()).collect());
+                    Decoded { albedo, normal_roughness, specular, hit: values(hit.u16_words()) }
+                })
+                .collect()
+        }
+    }
+
+    /// Normals that lean `lean` to the left and to the right in turn, as bumps a pixel wide do.
+    fn bumpy(scene: &mut Scene, roughness: f32, lean: f32) {
+        for (at, texel) in scene.normals.iter_mut().enumerate() {
+            let (x, y) = (at as u32 % scene.size[0], at as u32 / scene.size[0]);
+            let side = if (x + y) % 2 == 0 { lean } else { -lean };
+            *texel = gloss_normal(roughness, [side.sin(), 0.0, -side.cos()]);
+        }
+    }
+
+    #[test]
+    fn bumps_raise_the_roughness_guide_of_a_smooth_surface_and_of_no_other() {
+        let on = 1.0;
+        let size = [5, 5];
+        let middle = 12;
+        let guides = |scene: &Scene| -> [Decoded; 2] {
+            scene.decode(&[0.0, on]).try_into().unwrap_or_else(|_| unreachable!())
+        };
+
+        // Flat, smooth or not: nothing at all changes.
+        for roughness in [0.1, 0.4] {
+            let [off, on] = guides(&Scene::wall(size, 10.0, roughness));
+            for at in 0..25 {
+                assert_eq!(on.pixel(at), off.pixel(at), "roughness {roughness}, pixel {at}");
+            }
+        }
+
+        // Smooth and bumpy: rougher, the normal between the two leans; the rest as the material has it.
+        let mut wet = Scene::wall(size, 10.0, 0.1);
+        bumpy(&mut wet, 0.1, 0.3);
+        let [off, on] = guides(&wet);
+        let ([nx, _, nz, was], [mx, _, mz, is]) = (off.normal_roughness[middle], on.normal_roughness[middle]);
+        assert!((was - 0.1).abs() < 0.01, "{was}");
+        // Two of the neighbours lie in its plane and lean the other way: 0.098 becomes 0.106.
+        assert!((0.104..0.108).contains(&is), "{was} to {is}");
+        assert!(nx.abs() > 0.28 && mx.abs() < 0.85 * nx.abs() && mz < nz, "{nx} to {mx}");
+        assert!((mx * mx + mz * mz - 1.0).abs() < 0.01);
+        assert_eq!((on.albedo[middle], on.specular[middle], on.hit[middle]), (off.albedo[middle], off.specular[middle], off.hit[middle]));
+
+        // Flatter bumps, less roughness; half the strength, less of it. As steep as an edge is no bump.
+        let mut flatter = Scene::wall(size, 10.0, 0.1);
+        bumpy(&mut flatter, 0.1, 0.2);
+        assert!((was + 0.0005..is - 0.003).contains(&guides(&flatter)[1].normal_roughness[middle][3]));
+        let half = wet.decode(&[0.5]);
+        assert!((was + 0.002..is - 0.002).contains(&half[0].normal_roughness[middle][3]));
+        let mut edges = Scene::wall(size, 10.0, 0.1);
+        bumpy(&mut edges, 0.1, 0.45);
+        let [off, on] = guides(&edges);
+        assert_eq!(on.pixel(middle), off.pixel(middle));
+
+        // As rough as 0.65 or more: untouched, bumps or not.
+        let mut rough = Scene::wall(size, 10.0, 0.7);
+        bumpy(&mut rough, 0.7, 0.3);
+        let [off, on] = guides(&rough);
+        assert_eq!(on.normal_roughness, off.normal_roughness);
+
+        // The bumps around it are another surface's, far in front of its plane: this one stays as it is.
+        let mut apart = Scene::wall(size, 10.0, 0.1);
+        bumpy(&mut apart, 0.1, 0.3);
+        for (at, depth) in apart.depth.iter_mut().enumerate() {
+            if at != middle {
+                *depth = depth_at(5.0);
+            }
+        }
+        let [off, on] = guides(&apart);
+        assert_eq!(on.pixel(middle), off.pixel(middle));
+
+        for (raw, strength) in [(None, 1.0), (Some("0"), 0.0), (Some("off"), 0.0), (Some(" 0.5 "), 0.5), (Some("7"), 1.0), (Some("nan"), 1.0)] {
+            assert_eq!(parse_strength(raw), strength, "{raw:?}");
+        }
+    }
+
+    /// A kept surface: the title's bytes of the normal, then the mark and the roughness in 63 steps.
+    fn kept_surface(mark: u8, roughness: u8, normal: [f32; 3]) -> [u8; 4] {
+        let [_, r, g, b] = gloss_normal(0.0, normal);
+        [r, g, b, mark << 6 | roughness]
+    }
+
+    /// `texels` with another mark.
+    fn marked(texels: &[[u8; 4]], mark: u8) -> Vec<[u8; 4]> {
+        texels.iter().map(|&[r, g, b, a]| [r, g, b, a & 63 | mark << 6]).collect()
+    }
+
+    #[test]
+    fn a_wet_film_or_a_lacquer_takes_the_guides_of_the_rough_material_below_it() {
+        // Asphalt, too rough to have a hit distance of its own. All of it is wet but for the last three.
+        let size = [6, 1];
+        let mut scene = Scene::wall(size, 10.0, 0.9);
+        let leaning = [0.25, 0.0, -0.968];
+        let film = kept_surface(1, 6, leaning);
+        let texels = vec![film, film, film, [0; 4], [0, 0, 0, film[3]], kept_surface(2, 6, leaning)];
+        let [dry]: [Decoded; 1] = scene.decode(&[0.0]).try_into().unwrap_or_else(|_| unreachable!());
+        assert_eq!(dry.hit, vec![0.0; 6], "as rough as that, no ray says how far");
+        scene.finish = Some(texels.clone());
+        for wet in scene.decode(&[0.0, 1.0]) {
+            for at in 0..3 {
+                let (albedo, normal, specular, hit) = wet.pixel(at);
+                assert_eq!(albedo, dry.albedo[at], "the asphalt's own colour shows through");
+                assert!((normal[0] - 0.25).abs() < 0.003 && (normal[2] + 0.968).abs() < 0.003, "{normal:?}");
+                assert!((normal[3] - 6.0 / 63.0).abs() < 0.001, "{normal:?}");
+                assert_ne!(specular, dry.specular[at], "integrated over the film's lobe");
+                assert!((hit - 12.0).abs() < 0.01, "a smooth surface has its rays' distance: {hit}");
+            }
+            for at in 3..6 {
+                assert_eq!(wet.pixel(at), dry.pixel(at), "pixel {at} is dry");
+            }
+        }
+        // Another frame's, or that of two views.
+        for mark in [0, 2, 3] {
+            scene.finish = Some(marked(&texels, mark));
+            let left = scene.decode(&[0.0]);
+            assert!((0..6).all(|at| left[0].pixel(at) == dry.pixel(at)), "mark {mark}");
+        }
+        // Ripples in the film make it rougher, whatever the ground below; the dry ground beside it does not count.
+        let mut rippled = Scene::wall([5, 5], 10.0, 0.9);
+        let ripple = |at: usize| kept_surface(1, 6, [if at % 2 == 0 { 0.3 } else { -0.3 }, 0.0, -0.954]);
+        rippled.finish = Some((0..25).map(ripple).collect());
+        let toksvig = [1.0];
+        let rough = rippled.decode(&toksvig)[0].normal_roughness[12][3];
+        assert!(rough > 6.0 / 63.0 + 0.004 && rough < 0.2, "{rough}");
+        rippled.finish = Some((0..25).map(|at| if at == 12 { ripple(at) } else { [0; 4] }).collect());
+        let alone = rippled.decode(&toksvig)[0].normal_roughness[12][3];
+        assert!((alone - 6.0 / 63.0).abs() < 0.001, "{alone}");
+    }
+
     #[test]
     fn bilateral3_decode_shader_preserves_mid_roughness_excludes_misses_stops_on_normals_and_sends_sky_to_fp16_max() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -1285,6 +1725,7 @@ mod tests {
             device.CreateShaderResourceView(Some(&specular), Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM)), at(2));
             device.CreateShaderResourceView(Some(&hit_in), Some(&srv(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(3));
             device.CreateShaderResourceView(Some(&depth_in), Some(&srv(DXGI_FORMAT_R32_FLOAT)), at(4));
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(kept_finish::SURFACE)), at(5));
             for (i, (tex, fmt)) in [
                 (&out_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT),
                 (&out_norm, DXGI_FORMAT_R16G16B16A16_FLOAT),
@@ -1301,7 +1742,7 @@ mod tests {
                         Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
                     },
                 };
-                device.CreateUnorderedAccessView(Some(tex), None::<&ID3D12Resource>, Some(&uav), at(5 + i));
+                device.CreateUnorderedAccessView(Some(tex), None::<&ID3D12Resource>, Some(&uav), at(SRVS + i));
             }
 
             let id_cam = [
@@ -1587,6 +2028,7 @@ mod tests {
             device.CreateShaderResourceView(Some(&specular), Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM)), at(2));
             device.CreateShaderResourceView(Some(&hit_in), Some(&srv(DXGI_FORMAT_R16_FLOAT)), at(3));
             device.CreateShaderResourceView(Some(&depth_in), Some(&srv(DXGI_FORMAT_R32_FLOAT)), at(4));
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(kept_finish::SURFACE)), at(5));
             for (i, (tex, fmt)) in [
                 (&out_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT),
                 (&out_norm, DXGI_FORMAT_R16G16B16A16_FLOAT),
@@ -1603,7 +2045,7 @@ mod tests {
                         Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
                     },
                 };
-                device.CreateUnorderedAccessView(Some(tex), None::<&ID3D12Resource>, Some(&uav), at(5 + i));
+                device.CreateUnorderedAccessView(Some(tex), None::<&ID3D12Resource>, Some(&uav), at(SRVS + i));
             }
 
             let id_cam = [

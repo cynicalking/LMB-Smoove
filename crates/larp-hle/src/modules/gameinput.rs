@@ -723,9 +723,20 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 
 #[inline(never)]
 fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
+    let panel = crate::settings::panel::is_open();
+    if panel {
+        // ReShade's window is over the game: everything is let go until it closes.
+        withhold(pads, keys);
+    }
     overlay::frame(pads, keys);
     crate::settings::first_person_key(first_person_held(keys));
-    larp_gpu::overlay::ingame::is_open()
+    panel || larp_gpu::overlay::ingame::is_open()
+}
+
+/// No key held and every pad there is at rest.
+fn withhold(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) {
+    pads.iter_mut().flatten().for_each(|pad| *pad = PadState::default());
+    keys.clear();
 }
 
 fn first_person_held(keys: &[KeyState]) -> bool {

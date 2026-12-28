@@ -94,7 +94,7 @@
 //! tells; a record that carries no entry, or one that ended) are kept in
 //! maps by the record's words ([`SHARED`]), and a change finds those it
 //! meets by their range ([`RANGED_PLACED`]) and says so on the view. All
-//! let a view go that no list used for [`IDLE_FRAMES`] frames ([`sweep`]).
+//! let a view go that no list used for [`idle_frames`] frames ([`sweep`]).
 //!
 //! **Views of per-frame memory** are not kept so. A placed buffer view
 //! whose memory lies in the title's graphics heap (the transient pool and
@@ -139,6 +139,15 @@ const BLOCK: u32 = 256;
 /// the submitting thread looks.
 const IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
+/// With `LARP_STAGE_FAST` on, a use is noted at most once every this many frames ([`touch`]).
+const TOUCH_EVERY: u64 = 8;
+
+/// Frames after its last noted use at which a kept view is let go: [`IDLE_FRAMES`], plus the gap [`touch`] may leave
+/// between two notes when it writes only every [`TOUCH_EVERY`] frames. Without it a view used in every frame was
+/// taken for idle half the time, thrown away and made again at once. (Beer 0.15.5's, GPL-3.0-or-later.)
+fn idle_frames() -> u64 {
+    if stage_fast_on() { TOUCH_EVERY + IDLE_FRAMES } else { IDLE_FRAMES }
+}
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -1640,6 +1649,33 @@ fn carried_entry(r: &Record) -> Option<(u32, u32)> {
 /// slot: the words before it are their length and their address.
 const BYTES: u32 = 0xFFFF_FD00;
 
+/// The longest view of the fed heap that is made as a view with its end, and not named by its place
+/// in the heap view, which has none (`larp_shader::emit::BYTES_IN_HEAP`): one record of the title's
+/// (64 bytes a copy's row, 68 a group's).
+///
+/// The title binds a table of a single row where an object brings none of its own, and its programs
+/// look the object's own row up in it all the same: the second copy of a group reads row 1 of 1. On
+/// the console that is past the view's end and reads zeros, which mean "nothing set". Through the
+/// heap view it read whatever the title had written behind the row in that frame, and a strip of a
+/// parking lot jumped to nine times its light in single frames of a car's paint. (Beer 0.15.5's,
+/// GPL-3.0-or-later.)
+const ONE_ROW: u32 = 68;
+
+/// Whether a view of `len` bytes of the fed heap is made with its end ([`ONE_ROW`]).
+#[inline]
+fn needs_its_end(len: u32) -> bool {
+    len <= ONE_ROW && crate::perf_flags::short_view_end()
+}
+
+#[cfg(test)]
+#[test]
+fn a_table_of_one_row_keeps_its_end_and_a_longer_one_is_named_by_its_place() {
+    // A copy's row and a group's record are read at rows the title never wrote.
+    assert!(needs_its_end(64) && needs_its_end(68));
+    // Two rows and more: the title's own tables, thousands a frame, stay without a view.
+    assert!(!needs_its_end(128) && !needs_its_end(69) && !needs_its_end(2 << 20));
+}
+
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
@@ -1898,7 +1934,7 @@ fn stage_fast_on() -> bool {
 fn touch(used: &AtomicU64, now: u64) {
     let prev = used.load(Relaxed);
     if stage_fast_on() {
-        if now.wrapping_sub(prev) >= 8 || prev == 0 {
+        if now.wrapping_sub(prev) >= TOUCH_EVERY || prev == 0 {
             used.store(now, Relaxed);
         }
     } else if prev != now {
@@ -2480,6 +2516,7 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         Way::Unordered
     } else {
         match super::host::fed_bytes(resource, desc) {
+            Ok((_, len)) if needs_its_end(len) => Way::Short,
             Ok((at, len)) => {
                 ways::add(Way::Bytes);
                 return bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
@@ -2544,6 +2581,7 @@ pub(crate) fn carry_placed_buffer(
         Way::Unordered
     } else {
         match super::host::fed_bytes(resource, desc) {
+            Ok((_, len)) if needs_its_end(len) => Way::Short,
             Ok((at, len)) => {
                 ways::add(Way::Bytes);
                 return (bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), true);
@@ -2944,7 +2982,7 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle_frames() >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2979,7 +3017,7 @@ fn sweep_table_incremental(
 }
 
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
+/// for [`idle_frames`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
@@ -3006,7 +3044,7 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle_frames() < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
@@ -3177,6 +3215,35 @@ fn sweep_mines(frame: u64) {
             let mut mine = mine.lock().unwrap_or_else(|e| e.into_inner());
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut mine.slots);
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    /// DRW-F2: a view used in every frame is never old enough for the sweep, whether its use
+    /// is noted every frame or only every [`TOUCH_EVERY`] frames.
+    #[test]
+    fn a_view_used_every_frame_is_never_taken_for_idle() {
+        let used = AtomicU64::new(0);
+        for now in 1..1000u64 {
+            // The sweep of frame `now` sees the note of the frame before.
+            if now > 1 {
+                assert!(used.load(Relaxed) + idle_frames() >= now, "frame {now}");
+            }
+            touch(&used, now);
+        }
+        assert!(idle_frames() > TOUCH_EVERY || !stage_fast_on());
+    }
+
+    /// A view not used since frame 10 is let go once the limit has passed.
+    #[test]
+    fn a_view_unused_past_the_limit_is_idle() {
+        let used = AtomicU64::new(0);
+        touch(&used, 10);
+        let now = 10 + idle_frames() + 1;
+        assert!(used.load(Relaxed) + idle_frames() < now);
     }
 }
 
@@ -3395,6 +3462,8 @@ pub(crate) enum Way {
     /// Made as a view: typed; unordered access; its buffer or bytes not
     /// wholly in the fed heap (outside the graphics heap, or no heap fed).
     Typed,
+    /// Bytes of the fed heap, made as a view for its end ([`ONE_ROW`]).
+    Short,
     Unordered,
     Outside,
 }
@@ -3470,9 +3539,10 @@ pub(crate) mod ways {
         let at = |w: Way| v[w as usize];
         format!(
             "{:.0} of bytes of the fed heap, no view made (their records carry the bytes' place); made as views: {:.0} \
-             typed, {:.0} unordered, {:.0} outside the fed heap",
+             typed, {:.0} of a single row, {:.0} unordered, {:.0} outside the fed heap",
             at(Way::Bytes),
             at(Way::Typed),
+            at(Way::Short),
             at(Way::Unordered),
             at(Way::Outside),
         )
@@ -3658,6 +3728,7 @@ pub(crate) fn line(frames: f64) {
             views.len()
         );
     }
+    let idle = idle_frames();
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
@@ -3677,7 +3748,7 @@ pub(crate) fn line(frames: f64) {
          kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory), {:.1} staged views \
          they cleared at the event and {:.1} kept by address they met at the event, {:.1} met by one while made, {:.1} \
          kept by address found met at a use; let go {:.1} \
-         kept views of table entries and {:.1} kept by address (idle {IDLE_FRAMES} frames, or cleared); now {kept} kept \
+         kept views of table entries and {:.1} kept by address (idle {idle} frames, or cleared); now {kept} kept \
          views of table entries ({ranged} with a range), {placed} kept by address ({ranged_placed} with a range), {taken} of \
          {slots} staging slots handed out ({back} given back)",
         per(N::Made + 0) + per(N::Made + 1) + per(N::Made + 2) + per(N::Made + 3) + per(N::Nulls.into()),

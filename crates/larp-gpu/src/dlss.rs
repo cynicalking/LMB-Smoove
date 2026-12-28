@@ -160,6 +160,16 @@ static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 /// ([`render_frame_begins`]); without them the request is not raised.
 static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 
+/// The render thread's frame begins left before the settings menu's frame
+/// reset is asked for ([`ask_frame_reset`]); 0 with none asked.
+static MENU_RESET: AtomicU8 = AtomicU8::new(0);
+/// How many of the render thread's frame begins the settings menu's frame
+/// reset waits: a change given to the title's settings manager is committed
+/// by its update in the frame it was given in (`larp_hle::settings`
+/// `asking`), on the update thread, which runs a frame ahead of the render
+/// thread, so the reset asked two begins later reads the committed values.
+const MENU_RESET_FRAMES: u8 = 2;
+
 /// Monotonic generation counters for forced upscaler temporal-history resets ([`request_reset`]).
 /// When `LARP_HOT_SWAP_FILE` is unset, `RESET_REQ_GEN` stays 0 (single relaxed load on dispatch, zero RMW).
 static RESET_REQ_GEN: AtomicU64 = AtomicU64::new(0);
@@ -593,6 +603,32 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+/// The title's frame reset can be asked for while it runs: its request is
+/// hooked and the render thread tells its frames' begins.
+pub fn reset_live() -> bool {
+    RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+}
+
+/// For the settings menu: the title's frame reset, which makes its targets,
+/// pools and passes again from its current settings, asked for
+/// [`MENU_RESET_FRAMES`] render frames from now, so that a change of an
+/// option the title takes without one is taken by a reset too. Asks made
+/// before it runs are one reset. False, and nothing asked, where the reset
+/// cannot be asked for ([`reset_live`]). (From Fidelity.)
+pub fn ask_frame_reset() -> bool {
+    if !reset_live() {
+        return false;
+    }
+    MENU_RESET.store(MENU_RESET_FRAMES, Relaxed);
+    true
+}
+
+/// One frame begin of the settings menu's countdown ([`MENU_RESET`]):
+/// whether this is the begin the reset is asked at.
+fn menu_reset_due(left: &AtomicU8) -> bool {
+    left.load(Relaxed) != 0 && left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)) == Ok(1)
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
@@ -660,7 +696,11 @@ pub fn render_frame_begins(token: u64) {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     let boot_pending = BOOT_RESET_PENDING.load(Relaxed);
-    if request != 0 && ((taken != NOT_TAKEN && taken != asked_for()) || boot_pending) {
+    let menu = menu_reset_due(&MENU_RESET);
+    if menu && request != 0 {
+        tracing::info!("settings: the title's frame reset asked for, after a change in the settings menu");
+    }
+    if request != 0 && ((taken != NOT_TAKEN && taken != asked_for()) || boot_pending || menu) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -3540,6 +3580,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 teardown_rr_globals();
             }
         }
+        // Asked of every frame: what is kept is kept for the size of the last that asked.
+        let finish = active_rr.then(|| crate::rrraw::guides::kept_finish::take(render)).flatten();
         if RR_BROKEN.load(Relaxed)
             && let Some(old_rr) = detach_idle_rr(&ctx.rr_feature, true, true, 0)
         {
@@ -3574,7 +3616,10 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 .or_else(viewport_matrices)
                 .ok_or(RR_NO_CAMERA)
         });
-        let rr_inputs = active_rr.then(|| rr_inputs([render, upscale], planes, fov, depth_inverted, raw_matrices, (title_vectors as usize, title_depth as usize)));
+        let window = crate::gbuffer::window(crate::perf_flags::rr_fresh_frames(), reset);
+        let rr_inputs = active_rr.then(|| {
+            rr_inputs([render, upscale], planes, fov, depth_inverted, raw_matrices, (title_vectors as usize, title_depth as usize), window)
+        });
         let rr_reason = rr_inputs.as_ref().and_then(|inputs| inputs.as_ref().err().copied());
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let guide_sizes = rr_inputs
@@ -3913,6 +3958,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     planes,
                     depth_inverted,
                     camera,
+                    finish.as_ref(),
                 );
                 drop(_restore_guides);
                 match decoded {
@@ -4523,6 +4569,7 @@ fn rr_inputs(
     depth_inverted: bool,
     raw_matrices: Option<Result<[[[f32; 4]; 4]; 2], &'static str>>,
     (vectors, depth): (usize, usize),
+    window: u64,
 ) -> Result<(crate::gbuffer::Guides, [[[f32; 4]; 4]; 2]), &'static str> {
     if RR_BROKEN.load(Relaxed) {
         crate::rrhit::clear_camera();
@@ -4540,7 +4587,7 @@ fn rr_inputs(
         clear_rr_camera();
         return Err("the guide decode pass is not compiled yet");
     }
-    let guides = match crate::gbuffer::guides(sizes[0], vectors, depth) {
+    let guides = match crate::gbuffer::guides(sizes[0], vectors, depth, window) {
         Ok(guides) => guides,
         Err(why) => {
             crate::rrhit::clear_camera();
@@ -5031,6 +5078,23 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_s_frame_reset_is_asked_once_two_frames_on() {
+        use super::{MENU_RESET_FRAMES, menu_reset_due};
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        let left = AtomicU8::new(0);
+        assert!(!menu_reset_due(&left));
+        left.store(MENU_RESET_FRAMES, Relaxed);
+        let due: Vec<bool> = (0..4).map(|_| menu_reset_due(&left)).collect();
+        assert_eq!(due, [false, true, false, false]);
+        // A second change before the reset ran starts the wait again: one reset for both.
+        left.store(MENU_RESET_FRAMES, Relaxed);
+        assert!(!menu_reset_due(&left));
+        left.store(MENU_RESET_FRAMES, Relaxed);
+        let due: Vec<bool> = (0..3).map(|_| menu_reset_due(&left)).collect();
+        assert_eq!(due, [false, true, false]);
+    }
+
+    #[test]
     fn effective_sr_preset_resolves_the_split_default_per_quality_mode() {
         use super::{PRESET_DEFAULT, PRESET_K, PRESET_L, PRESET_M, effective_sr_preset, perf_quality};
         for (ratio, want) in [
@@ -5479,6 +5543,134 @@ mod rr_tests {
         crate::gbuffer::watch(false);
         crate::gbuffer::clear();
         assert_eq!(crate::gbuffer::guide_slot(title(&guides[2])), None);
+    }
+
+    #[test]
+    fn rr_guides_survive_undefined_barrier_when_second_gbuffer_is_bound() {
+        use std::ptr::{from_ref, null};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::{IUnknown, Interface};
+
+        const UNDEFINED: u32 = crate::barriers::LAYOUT_UNDEFINED;
+        const GROUP_TEXTURE: u32 = 1;
+        const SYNC_PIXEL_SHADING: u32 = 0x10;
+        const TITLE_SHADER_RESOURCE: u32 = 6;
+        #[repr(C)]
+        struct BarrierGroup {
+            kind: u32,
+            count: u32,
+            records: *const u8,
+        }
+        #[repr(C)]
+        struct TextureRecord {
+            sync: [u32; 2],
+            access: [u32; 2],
+            layout: [u32; 2],
+            resource: usize,
+            sub: [u32; 6],
+            flags: u32,
+            _pad: u32,
+        }
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let _watch = crate::gbuffer::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let make = || {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut raw = null();
+            assert_eq!(
+                crate::resource::create_committed(
+                    null(),
+                    from_ref(&heap).cast(),
+                    0,
+                    from_ref(&desc).cast(),
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                    null(),
+                    &crate::resource::PAGEABLE_IIDS[0],
+                    &mut raw,
+                ),
+                crate::object::S_OK
+            );
+            assert!(!raw.is_null());
+            let owner = unsafe { IUnknown::from_raw(raw.cast_mut().cast()) };
+            let copy = crate::resource::host_copy(raw).expect("host texture");
+            (owner, copy)
+        };
+        let main_guides = [make(), make(), make()];
+        let main_vectors = make();
+        let main_depth = make();
+        let mirror_guides = [make(), make(), make()];
+        let mirror_vectors = make();
+        let mirror_depth = make();
+        let title = |t: &(IUnknown, Arc<crate::resource::HostTexture>)| t.0.as_raw() as usize;
+        let barrier = |list: &crate::host::HostList, resource: usize, sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| {
+            let record = TextureRecord {
+                sync,
+                access,
+                layout,
+                resource,
+                sub: crate::barriers::WHOLE,
+                flags: 0,
+                _pad: 0,
+            };
+            let group = BarrierGroup { kind: GROUP_TEXTURE, count: 1, records: from_ref(&record).cast() };
+            crate::barriers::title_groups(list, 1, from_ref(&group).cast());
+            crate::barriers::flush(list);
+        };
+        let read = [crate::barriers::SYNC_ALL, SYNC_PIXEL_SHADING];
+        let read_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_SHADER_RESOURCE];
+        let gone = [SYNC_PIXEL_SHADING, crate::barriers::SYNC_NONE];
+        let gone_access = [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_NO_ACCESS];
+
+        crate::gbuffer::clear();
+        crate::gbuffer::watch(true);
+        let formats = [29, 28, 28, 28, 34, 28, 0, 0, 45];
+        let mut main_slots = [0usize; 8];
+        main_slots[..3].copy_from_slice(&main_guides.each_ref().map(title));
+        main_slots[4] = title(&main_vectors);
+        crate::gbuffer::targets_bound(&formats, &main_slots, title(&main_depth));
+
+        let mut mirror_slots = [0usize; 8];
+        mirror_slots[..3].copy_from_slice(&mirror_guides.each_ref().map(title));
+        mirror_slots[4] = title(&mirror_vectors);
+        crate::gbuffer::targets_bound(&formats, &mirror_slots, title(&mirror_depth));
+
+        let list = host.new_list().expect("direct command list");
+        list.mark_work();
+        for t in &main_guides {
+            barrier(&list, title(t), read, read_access, [crate::barriers::LAYOUT_COMMON, TITLE_SHADER_RESOURCE]);
+        }
+        let sampled = [1, 2].map(|s| list.layout_of_now(&main_guides[s].1, 0));
+        assert!(sampled.iter().all(|l| l.is_some_and(|layout| layout != UNDEFINED)));
+
+        barrier(&list, title(&main_guides[1]), gone, gone_access, [TITLE_SHADER_RESOURCE, UNDEFINED]);
+        barrier(&list, title(&main_guides[2]), gone, gone_access, [TITLE_SHADER_RESOURCE, UNDEFINED]);
+        assert_eq!(list.layout_of_now(&main_guides[1].1, 0), sampled[0], "main normals guide keeps its layout");
+        assert_eq!(list.layout_of_now(&main_guides[2].1, 0), sampled[1], "main specular guide keeps its layout");
+
+        let plan = plan_rr_guides(&list, main_guides.each_ref().map(|t| title(t) as This)).expect("no main guide undefined");
+        assert_eq!(plan.textures.len(), 3);
+        drop(transition_rr_guides(&list, &plan));
+        list.close();
+        host.execute(&[&list]);
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("device removed");
+
+        crate::gbuffer::watch(false);
+        crate::gbuffer::clear();
     }
 
     #[test]

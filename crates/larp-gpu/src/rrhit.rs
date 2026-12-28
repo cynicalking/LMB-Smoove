@@ -341,6 +341,19 @@ pub fn set_full_res_reflections(full: bool) {
     FULL_RES_REFL.store(full, Relaxed);
 }
 
+static TOP_LIGHT: AtomicBool = AtomicBool::new(true);
+
+/// Says whether some of the title's lighting lists are as long as on the full grid: at its highest light level, and at
+/// any level with raw reflections (`crate::indirect::split_parts`).
+pub fn set_top_light(top: bool) {
+    TOP_LIGHT.store(top, Relaxed);
+}
+
+/// The light was on the full grid when its level was last read ([`set_top_light`]), or none has been read yet.
+pub(crate) fn top_light() -> bool {
+    TOP_LIGHT.load(Relaxed)
+}
+
 /// Whether the title's stochastic reflections were last published as running at full render resolution.
 pub fn full_res_reflections() -> bool {
     FULL_RES_REFL.load(Relaxed)

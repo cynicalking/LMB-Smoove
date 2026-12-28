@@ -572,24 +572,16 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
-/// A pipeline's name on disk: the hash of what its host
-/// description holds, salted when the HDR layer is bound.
-#[cfg(test)]
-pub(crate) fn name_with_hdr(kind: &str, root: &[u8], code: &[&[u8]], state: &str, hdr_layer: bool) -> String {
-    name_with_hdr_mode(kind, root, code, state, hdr_layer, None)
-}
-
-pub(crate) fn name_with_hdr_mode(
-    kind: &str, root: &[u8], code: &[&[u8]], state: &str, hdr_layer: bool, mode: Option<u64>,
-) -> String {
-    let mode = mode.map(u64::to_le_bytes);
+/// A pipeline's name on disk: the hash of what its host description holds, with the constants of
+/// the layer's own it binds (`host::LayerConstants::tag`).
+pub(crate) fn name_with_layer(kind: &str, root: &[u8], code: &[&[u8]], state: &str, layer: Option<u64>) -> String {
+    let layer = layer.map(u64::to_le_bytes);
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root]
         .into_iter()
         .chain(code.iter().copied())
         .chain([state.as_bytes()])
-        .chain(hdr_layer.then_some(b"hdr".as_slice()))
-        .chain(mode.as_ref().map(|tag| tag.as_slice()))
+        .chain(layer.as_ref().map(|tag| tag.as_slice()))
     {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
@@ -597,7 +589,7 @@ pub(crate) fn name_with_hdr_mode(
     h.finalize().to_hex()[..32].to_owned()
 }
 
-/// The entry's file for the pipeline named `name` ([`name_with_hdr`], 32 hex
+/// The entry's file for the pipeline named `name` ([`name_with_layer`], 32 hex
 /// digits).
 fn path_of(dir: &Path, name: &str) -> PathBuf {
     let split = name.len().min(2);
@@ -1949,19 +1941,14 @@ mod read_error_tests {
 }
 
 #[cfg(test)]
-mod hdr_cache_key_tests {
-    use super::{name_with_hdr, name_with_hdr_mode};
+mod layer_cache_key_tests {
+    use super::name_with_layer;
 
     #[test]
-    fn hdr_layer_cache_keys_never_collide_and_sdr_matches_baseline() {
-        let sdr = name_with_hdr("graphics", b"root", &[b"dxil"], "state", false);
-        let hdr = name_with_hdr("graphics", b"root", &[b"dxil"], "state", true);
-        assert_ne!(sdr, hdr);
-        let joined = name_with_hdr_mode("graphics", b"root", &[b"dxil"], "state", true, Some(41));
-        let vignette = name_with_hdr_mode("graphics", b"root", &[b"dxil"], "state", true, Some(43));
-        for (i, key) in [&sdr, &hdr, &joined, &vignette].iter().enumerate() {
-            assert!(![&sdr, &hdr, &joined, &vignette][..i].contains(key));
-        }
+    fn layer_cache_keys_never_collide_and_none_matches_the_baseline() {
+        let name = |layer| name_with_layer("graphics", b"root", &[b"dxil"], "state", layer);
+        let (sdr, vignette, renodx) = (name(None), name(Some(43)), name(Some(44)));
+        assert!(sdr != vignette && sdr != renodx && vignette != renodx);
         let mut baseline = blake3::Hasher::new();
         for part in [b"graphics".as_slice(), b"root", b"dxil", b"state"] {
             baseline.update(&(part.len() as u64).to_le_bytes());

@@ -346,14 +346,103 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             let _ = sig_guard_enabled();
-            match folder()? {
-                Some(dir) => read(&dir).map(compact),
-                None => Ok(HashMap::new()),
-            }
+            let mut files = match folder()? {
+                Some(dir) => {
+                    let mut files = read(&dir)?;
+                    add_lamp_rays(&dir.join(LAMP_RAYS), &mut files);
+                    files
+                }
+                None => HashMap::new(),
+            };
+            add_renodx(&mut files)?;
+            Ok(compact(files))
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// The folder in the replacements' of the lamps' shadow programs for runs with Ray Reconstruction.
+const LAMP_RAYS: &str = "lamp-rays";
+
+/// `LARP_RR_LAMPS`: whether the lamps' ray-traced shadows are made for Ray Reconstruction, every pixel with its own
+/// rays and none of the title's filters over neighbours and earlier frames. By itself where the run asks for it as
+/// its upscaler; without it their edges would be grainy. The same for the run and for the building of its shaders, so
+/// it goes by the variables alone.
+fn lamp_rays_wanted(asked: Option<&str>, upscaler: Option<&str>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => {
+            matches!(upscaler.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("dlss-rr" | "dlss_rr" | "rr" | "5"))
+        }
+        Some(v) => !matches!(v, "0" | "off" | "false" | "no"),
+    }
+}
+
+/// Puts the programs of `dir` in place of those of the same names in `files`, whose interfaces and structure views they
+/// share: they stand for the same programs of the title.
+fn add_lamp_rays(dir: &Path, files: &mut HashMap<(String, &'static str), File>) {
+    let on = lamp_rays_wanted(std::env::var("LARP_RR_LAMPS").ok().as_deref(), std::env::var("LARP_UPSCALER").ok().as_deref());
+    if !on || !dir.is_dir() {
+        tracing::info!(on, there = dir.is_dir(), "lamp shadows: the title's rates and filters (LARP_RR_LAMPS)");
+        return;
+    }
+    let rays = match read(dir) {
+        Ok(rays) => rays,
+        Err(why) => {
+            tracing::warn!("lamp shadows: {why}; the title's rates and filters");
+            return;
+        }
+    };
+    let mut programs = 0;
+    for (key, mut file) in rays {
+        let Some(base) = files.get(&key) else {
+            tracing::warn!(file = %file.path.display(), "lamp shadows: left out, there is no program of this name beside it");
+            continue;
+        };
+        share_interface(&mut file, base);
+        files.insert(key, file);
+        programs += 1;
+    }
+    tracing::info!(programs, "lamp shadows: every pixel its own rays, unfiltered, for Ray Reconstruction (LARP_RR_LAMPS)");
+}
+
+/// Gives `file` and its variants the interface and the structure views of `base`.
+fn share_interface(file: &mut File, base: &File) {
+    file.views = base.views.clone();
+    file.heap = base.heap;
+    file.interface = base.interface.clone();
+    if let Some(wide) = file.wide.as_deref_mut() {
+        share_interface(wide, base);
+    }
+}
+
+/// Whether `file` is one of [`LAMP_RAYS`]'s.
+fn is_lamp_rays(file: &File) -> bool {
+    file.path.ancestors().skip(1).take(2).any(|dir| dir.file_name().is_some_and(|name| name == LAMP_RAYS))
+}
+
+#[cfg(test)]
+#[test]
+fn lamps_have_their_own_rays_only_for_ray_reconstruction_unless_told() {
+    assert!(lamp_rays_wanted(None, Some("dlss-rr")) && !lamp_rays_wanted(None, Some("dlss")) && !lamp_rays_wanted(None, None));
+    for upscaler in [None, Some("dlss"), Some("dlss-rr")] {
+        assert!(lamp_rays_wanted(Some("1"), upscaler) && !lamp_rays_wanted(Some(" Off "), upscaler));
+    }
+}
+
+/// The RenoDX mod's programs (`crate::renodx`), where this run uses them. The mod works as a whole, but
+/// a file of the folder for one of its programs still goes first, to try a change.
+fn add_renodx(files: &mut HashMap<(String, &'static str), File>) -> Result<(), String> {
+    for p in crate::renodx::programs() {
+        let one = |code: &[u8], heap: &str| {
+            usable(&format!("{}.{}.dxil", p.hash, p.stage), Path::new("renodx").join(heap).join(p.name), code.to_vec())
+                .map_err(|e| format!("the RenoDX mod's {}: {e}", p.name))
+        };
+        let (key, mut file) = one(p.code, "")?;
+        file.wide = Some(Box::new(one(p.wide, "wide")?.1));
+        files.entry(key).or_insert(file);
+    }
+    Ok(())
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -530,33 +619,12 @@ fn nvidia_host() -> bool {
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
-    let (files, refused) = read_with_effects(
-        dir,
-        crate::tonemap::wanted(),
-        crate::tonemap::vignette_off(),
-        crate::hdr::hdr_enabled(),
-        larp_shader::emit::hdr_join::cache_tag,
-    )?;
+    let (files, refused) = read_folder(dir)?;
     REFUSED.fetch_add(refused, Relaxed);
     Ok(files)
 }
 
-fn joined_variant(name: &str, tonemap: bool, join_tag: impl Fn(u64) -> Option<u64>) -> bool {
-    let Some(tag) = name.split('.').next().and_then(|hash| u64::from_str_radix(hash, 16).ok()).and_then(join_tag) else {
-        return false;
-    };
-    let legacy_hdr_composite =
-        name.ends_with(".pixel.hdr.dxil") || name.ends_with(".pixel.views") || name.ends_with(".pixel.interface");
-    tag != 43 || !(tonemap && legacy_hdr_composite)
-}
-
-fn read_with_effects(
-    dir: &Path,
-    tonemap: bool,
-    vignette_off: bool,
-    hdr_output: bool,
-    join_tag: impl Fn(u64) -> Option<u64>,
-) -> Result<(HashMap<(String, &'static str), File>, u64), String> {
+fn read_folder(dir: &Path) -> Result<(HashMap<(String, &'static str), File>, u64), String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -567,15 +635,6 @@ fn read_with_effects(
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .collect();
-    let found = paths.len();
-    paths.retain(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| joined_variant(n, tonemap, &join_tag)));
-    if paths.len() < found {
-        tracing::info!(
-            left_out = found - paths.len(),
-            "shader replacements: composites the native HDR and vignette join owns are left to it, so the F10 \
-             HDR and vignette settings apply"
-        );
-    }
     if paths.is_empty() {
         return Ok((files, refused));
     }
@@ -610,27 +669,9 @@ fn read_with_effects(
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     let (lists, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| is_hash_list(p));
-    // Plain replacements sort first. With HDR tone mapping off, only the
-    // composites are eligible for the vignette override in HDR. SDR uses
-    // dedicated variants built from the existing SDR composite sources.
     for path in paths {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let hdr = name.ends_with(".hdr.dxil");
-        if hdr && !tonemap {
-            let composite = name.strip_suffix(".pixel.hdr.dxil")
-                .is_some_and(|hash| crate::tonemap::COMPOSITE_VARIANTS.contains(&hash));
-            if !(vignette_off && hdr_output && composite) {
-                continue;
-            }
-        }
-        if name.ends_with(".vignette.dxil") && (!vignette_off || hdr_output) {
-            continue;
-        }
         match load(&path) {
             Ok((key, file)) => {
-                if hdr && tonemap {
-                    tracing::info!(file = %path.display(), "shader replacement: native HDR tone mapping");
-                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -772,14 +813,10 @@ fn parse_hash_list(text: &str) -> (HashSet<ReplacementHash>, Vec<usize>) {
     (listed, bad_lines)
 }
 
-fn is_hdr_replacement(file: &File) -> bool {
-    file.path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".hdr.dxil"))
-}
-
 fn mark_packed_shifts(files: &mut HashMap<(String, &'static str), File>, listed: &HashSet<ReplacementHash>) {
     for ((hash, _), file) in files.iter_mut() {
         file.packed_shifts =
-            !is_hdr_replacement(file) && ReplacementHash::parse(hash).is_some_and(|hash| listed.contains(&hash));
+            ReplacementHash::parse(hash).is_some_and(|hash| listed.contains(&hash));
     }
 }
 
@@ -790,7 +827,7 @@ fn plain(file: &File) -> bool {
 fn mark_v1_table_abi(files: &mut HashMap<(String, &'static str), File>, listed: &HashSet<ReplacementHash>) {
     for ((hash, _), file) in files.iter_mut() {
         let is_listed =
-            !is_hdr_replacement(file) && ReplacementHash::parse(hash).is_some_and(|hash| listed.contains(&hash));
+            ReplacementHash::parse(hash).is_some_and(|hash| listed.contains(&hash));
         file.v1_table_abi = is_listed && plain(file);
         if is_listed && !file.v1_table_abi {
             tracing::warn!(
@@ -907,7 +944,7 @@ fn a_sentinel_without_a_program_hash_is_left_out_without_a_refusal() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("empty_zero_hlsl.views"), b"# empty").unwrap();
     std::fs::write(dir.join("002e93a6cc2aa355.kernel.views"), b"").unwrap();
-    let read = read_with_effects(&dir, false, false, false, |_| None);
+    let read = read_folder(&dir);
     std::fs::remove_dir_all(&dir).unwrap();
     let (files, refused) = read.expect("a readable folder");
     assert!(files.is_empty());
@@ -1098,12 +1135,18 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".vignette.dxil")).or_else(|| key(name, ".dxil")) else {
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"));
+    usable(name, path.to_owned(), bytes?)
+}
+
+/// The container `bytes`, named `name`, from `path` (for the log).
+fn usable(name: &str, path: PathBuf, bytes: Vec<u8>) -> Result<((String, &'static str), File), String> {
+    let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut bytes = bytes;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1124,7 +1167,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let file = File {
         store_provenance: larp_shader::emit::StoreProvenance::scan_dxil(&bytes),
-        path: path.to_owned(),
+        path,
         bytes: bytes.into(),
         digest_set,
         bindings,
@@ -1192,16 +1235,16 @@ pub(crate) fn sampler_registers(dxil: &[u8]) -> Option<Vec<u32>> {
 /// are raw views or, the layer's own, root descriptors), immediate samplers
 /// at `s<n> space0`. A structure binds only at a host structure's slot
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
-/// Whether `b` is the layer's constants (`b13 space50`, [`crate::tonemap`]).
+/// Whether `b` is the constants of the RenoDX mod's programs (`b0 space50`, [`crate::renodx`]).
 fn layer_constants_binding(b: &Binding) -> bool {
-    b.kind == 2 && b.space == crate::tonemap::LAYER_CONSTANTS_SPACE
+    b.kind == 2 && b.space == crate::renodx::SPACE
 }
 
-/// The programs whose active replacement binds the layer's constants (`b13 space50`), by hash.
+/// The programs whose active replacement binds the RenoDX mod's constants (`b0 space50`), by hash.
 static LAYER: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 static LAYER_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the active replacement for program `hash` binds the layer's constants (`crate::tonemap`).
+/// Whether the active replacement for program `hash` binds the RenoDX mod's constants (`crate::renodx`).
 /// Lock-free fast-path returns `false` immediately in SDR (zero SDR overhead).
 pub fn layer_constants(hash: &str) -> bool {
     if !LAYER_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
@@ -1218,7 +1261,7 @@ pub fn layer_constants(hash: &str) -> bool {
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
     if layer_constants_binding(b) {
-        return register == crate::tonemap::LAYER_CONSTANTS_REGISTER;
+        return register == crate::renodx::REGISTER;
     }
     match b.kind {
         2 => {
@@ -1572,6 +1615,20 @@ fn skipped_by_env(hash: &str) -> bool {
     !list.is_empty() && list.iter().any(|h| h == hash)
 }
 
+/// The temporal resolve of the bounced light (`shaders/replace/34fb51b8a0312e82.compute.hlsl`).
+const STEADY_LIGHT: &str = "34fb51b8a0312e82";
+
+/// Whether `hash` is [`STEADY_LIGHT`] and `LARP_GI_STEADY` (default on) is `0`: the title's own then runs.
+fn steady_light_left_out(hash: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    hash == STEADY_LIGHT
+        && !*ON.get_or_init(|| {
+            let on = parse_env_default_on(std::env::var("LARP_GI_STEADY").ok().as_deref());
+            tracing::info!(on, "bounced light: the steadier resolve over earlier frames (LARP_GI_STEADY)");
+            on
+        })
+}
+
 /// Validated replacement bytes and metadata for the selected variant.
 pub(crate) struct Applied<'a> {
     pub(crate) path: &'a Path,
@@ -1586,6 +1643,11 @@ fn binds_flat_table(file: &File, slot: u8) -> bool {
             && b.lower <= b.upper
             && (b.lower..=b.upper).contains(&u32::from(slot))
     })
+}
+
+/// Whether `b` is the raw buffer `t<slot> space1` (or a range with it).
+fn binds_srv(b: &Binding, slot: u8) -> bool {
+    b.kind == 4 && !b.structure && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(slot))
 }
 
 fn undeclared_binding<'a>(host: &HostShader, bindings: &'a [Binding]) -> Option<&'a Binding> {
@@ -1638,7 +1700,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 }
 
 pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) -> Option<Applied<'static>> {
-    if skipped_by_env(hash) {
+    if skipped_by_env(hash) || crate::rr_sun::left_out(hash) || steady_light_left_out(hash) {
         return None;
     }
     // `f8425d3c03df62a0` is compiled with `-enable-16bit-types` (native SM 6.2 fp16);
@@ -1707,7 +1769,15 @@ fn apply_file<'a>(hash: &str, stage: &str, host: &mut HostShader, file: &'a File
     // View validation only needs the binding metadata. Keep the original
     // code available for the signature guard and for a refused replacement.
     let translated = std::mem::take(&mut host.dxil);
-    let with = with_views_on_sparse_layout(host, &file.views, reads_positions(code));
+    let with = with_views_on_sparse_layout(host, &file.views, reads_positions(code))
+        .and_then(|mut with| crate::rr_sun::declare(hash, &mut with).map(|()| with))
+        .and_then(|mut with| {
+            if is_lamp_rays(code) { crate::rr_sun::declare_lamps(&mut with).map(|()| with) } else { Ok(with) }
+        })
+        .map(|mut with| {
+            crate::renodx::declare(hash, &mut with);
+            with
+        });
     host.dxil = translated;
     let mut with = match with {
         Ok(with) => with,
@@ -1728,15 +1798,17 @@ fn apply_file<'a>(hash: &str, stage: &str, host: &mut HostShader, file: &'a File
     // HLSL shaders receive stripped `t252` words and still read `t253`, which
     // the host always keeps populated.
     if !with.root_srvs.contains(&SLOT_SHIFTS)
-        && code.bindings.iter().any(|b| {
-            b.kind == 4
-                && !b.structure
-                && b.space == ROOT_CBV_SPACE
-                && b.lower <= u32::from(SLOT_SHIFTS)
-                && u32::from(SLOT_SHIFTS) <= b.upper
-        })
+        && code.bindings.iter().any(|b| binds_srv(b, SLOT_SHIFTS))
     {
         with.root_srvs.push(SLOT_SHIFTS);
+    }
+    // A pixel translation may read its tables as constant buffers (`flat_tables`) and not list them.
+    // The host makes the lists for whoever names them, of the tables the stage has.
+    if !with.root_srvs.contains(&SLOT_TABLES)
+        && with.user_data.iter().any(|u| u.root == RootType::Table)
+        && code.bindings.iter().any(|b| binds_srv(b, SLOT_TABLES))
+    {
+        with.root_srvs.push(SLOT_TABLES);
     }
     let undeclared = undeclared_binding(&with, &code.bindings);
     if let Some(b) = undeclared {
@@ -2435,7 +2507,7 @@ mod hdr_replace_precedence_tests {
         if with_layer_cbv {
             psv0.extend_from_slice(&1u32.to_le_bytes()); // resource count
             psv0.extend_from_slice(&24u32.to_le_bytes()); // record stride
-            for w in [2u32, crate::tonemap::LAYER_CONSTANTS_SPACE, 13, 13, 0, 0] {
+            for w in [2u32, crate::renodx::SPACE, 0, 0, 0, 0] {
                 psv0.extend_from_slice(&w.to_le_bytes());
             }
         } else {
@@ -2476,192 +2548,11 @@ mod hdr_replace_precedence_tests {
         }
         std::fs::write(dir.join("123456789abcdef0.pixel.dxil"), minimal_pixel_dxil(false)).unwrap();
 
-        let (files, refused) = read_with_effects(&dir, false, false, false, |_| None).unwrap();
+        let (files, refused) = read_folder(&dir).unwrap();
         assert_eq!(refused, 0);
         assert!(files.contains_key(&("123456789abcdef0".to_owned(), "pixel")));
         assert_eq!(files.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn every_file_of_a_joined_composite_is_left_to_the_join_and_other_replacements_are_kept() {
-        let dir = std::env::temp_dir().join(format!("larp-join-replacements-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
-        let joins = |hash| {
-            if larp_shader::emit::hdr_join::PROGRAMS.contains(&hash) {
-                Some(41)
-            } else {
-                larp_shader::emit::hdr_join::BLITS.contains(&hash).then_some(42)
-            }
-        };
-        let read = || read_with_effects(&dir, true, true, true, joins).unwrap();
-        assert!(read().0.is_empty());
-        let owned: Vec<String> = larp_shader::emit::hdr_join::PROGRAMS
-            .iter()
-            .chain(larp_shader::emit::hdr_join::BLITS)
-            .map(|hash| format!("{hash:016x}"))
-            .collect();
-        assert_eq!(owned.len(), 14);
-        for hash in &owned {
-            for suffix in ["", ".hdr", ".vignette"] {
-                std::fs::write(dir.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(!suffix.is_empty()))
-                    .unwrap();
-            }
-            std::fs::write(dir.join("heap-2097152").join(format!("{hash}.pixel.dxil")), minimal_pixel_dxil(false))
-                .unwrap();
-            std::fs::write(dir.join(format!("{hash}.pixel.views")), b"unused").unwrap();
-            std::fs::write(dir.join(format!("{hash}.pixel.interface")), b"unused").unwrap();
-        }
-        let other = "123456789abcdef0";
-        let plain = dir.join(format!("{other}.pixel.dxil"));
-        std::fs::write(&plain, minimal_pixel_dxil(false)).unwrap();
-        let (files, refused) = read();
-        assert_eq!(refused, 0);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[&(other.to_owned(), "pixel")].path, plain);
-
-        let (_, refused) = read_with_effects(&dir, true, true, true, |_| None).unwrap();
-        assert!(refused > 0, "with the join off the composites' sidecars are read again");
-        for hash in &owned {
-            for sidecar in ["views", "interface"] {
-                std::fs::remove_file(dir.join(format!("{hash}.pixel.{sidecar}"))).unwrap();
-            }
-        }
-        let (files, refused) = read_with_effects(&dir, true, true, true, |_| None).unwrap();
-        assert_eq!(refused, 0);
-        assert_eq!(files.len(), owned.len() + 1);
-        assert!(owned.iter().all(|hash| files.contains_key(&(hash.clone(), "pixel"))));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_runtime_armed_vignette_on_start_leaves_composites_to_the_translation_and_a_default_start_keeps_them() {
-        let dir = std::env::temp_dir().join(format!("larp-vignette-runtime-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
-        let armed = |hash| larp_shader::emit::hdr_join::PROGRAMS.contains(&hash).then_some(43);
-        let composites: Vec<String> =
-            larp_shader::emit::hdr_join::PROGRAMS.iter().map(|hash| format!("{hash:016x}")).collect();
-        for hash in &composites {
-            for suffix in ["", ".hdr", ".vignette"] {
-                std::fs::write(dir.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(!suffix.is_empty()))
-                    .unwrap();
-            }
-        }
-        let other = "123456789abcdef0";
-        let plain = dir.join(format!("{other}.pixel.dxil"));
-        std::fs::write(&plain, minimal_pixel_dxil(false)).unwrap();
-
-        for (what, hdr_output) in [("SDR", false), ("HDR with tone mapping off", true)] {
-            let (files, refused) = read_with_effects(&dir, false, false, hdr_output, armed).unwrap();
-            assert_eq!(refused, 0, "{what}");
-            assert_eq!(files.len(), 1, "{what}: every composite file is left to the hooked translation");
-            assert_eq!(files[&(other.to_owned(), "pixel")].path, plain, "{what}");
-        }
-
-        for (what, hdr_output) in [("SDR", false), ("HDR with tone mapping off", true)] {
-            let (files, refused) = read_with_effects(&dir, false, false, hdr_output, |_| None).unwrap();
-            assert_eq!(refused, 0, "{what}");
-            assert_eq!(files.len(), composites.len() + 1, "{what}: a default start keeps its plain replacements");
-            for hash in &composites {
-                let file = &files[&(hash.clone(), "pixel")];
-                assert_eq!(file.path, dir.join(format!("{hash}.pixel.dxil")), "{what}");
-                assert!(!is_hdr_replacement(file), "{what}");
-            }
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_vignette_only_join_drops_the_plain_and_vignette_composites_but_keeps_a_wanted_hdr_one() {
-        let dir = std::env::temp_dir().join(format!("larp-vignette-join-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let hash = "7c649c422f6208e4";
-        let vignette_only = |h| (h == 0x7c64_9c42_2f62_08e4).then_some(43);
-        for suffix in ["", ".hdr", ".vignette"] {
-            std::fs::write(dir.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(!suffix.is_empty()))
-                .unwrap();
-        }
-        let (sdr, refused) = read_with_effects(&dir, false, true, false, vignette_only).unwrap();
-        assert_eq!(refused, 0);
-        assert!(sdr.is_empty(), "SDR with the vignette off: the joined translation draws the composite");
-        let (hdr, refused) = read_with_effects(&dir, true, true, true, vignette_only).unwrap();
-        assert_eq!(refused, 0);
-        assert!(is_hdr_replacement(&hdr[&(hash.to_owned(), "pixel")]));
-        assert!(!joined_variant(&format!("{hash}.pixel.hdr.dxil"), true, vignette_only));
-        assert!(joined_variant(&format!("{hash}.pixel.hdr.dxil"), false, vignette_only));
-        assert!(joined_variant(&format!("{hash}.pixel.vignette.dxil"), true, vignette_only));
-        assert!(joined_variant(&format!("{hash}.pixel.dxil"), true, vignette_only));
-        assert!(!joined_variant(&format!("{hash}.pixel.dxil"), true, |_| None));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn hdr_replacement_only_loads_when_hdr_tonemap_wanted_and_supersedes_sdr() {
-        assert_eq!(
-            key("7c649c422f6208e4.pixel.hdr.dxil", ".hdr.dxil").map(|(h, s, _)| (h, s)),
-            Some(("7c649c422f6208e4".to_owned(), "pixel"))
-        );
-        assert_eq!(
-            key("7c649c422f6208e4.pixel.dxil", ".dxil").map(|(h, s, _)| (h, s)),
-            Some(("7c649c422f6208e4".to_owned(), "pixel"))
-        );
-        assert!("7c649c422f6208e4.pixel.dxil" < "7c649c422f6208e4.pixel.hdr.dxil");
-
-        let tmp = std::env::temp_dir().join(format!("larp_hdr_prec_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("heap-2097152")).unwrap();
-
-        let sdr_bytes = minimal_pixel_dxil(false);
-        let hdr_bytes = minimal_pixel_dxil(true);
-        std::fs::write(tmp.join("7c649c422f6208e4.pixel.dxil"), &sdr_bytes).unwrap();
-        std::fs::write(tmp.join("7c649c422f6208e4.pixel.hdr.dxil"), &hdr_bytes).unwrap();
-        std::fs::write(tmp.join("heap-2097152").join("7c649c422f6208e4.pixel.dxil"), &sdr_bytes).unwrap();
-        std::fs::write(tmp.join("heap-2097152").join("7c649c422f6208e4.pixel.hdr.dxil"), &hdr_bytes).unwrap();
-
-        let (sdr_map, _) = read_with_effects(&tmp, false, false, false, |_| None).unwrap();
-        let sdr_file = sdr_map.get(&("7c649c422f6208e4".to_owned(), "pixel")).expect("SDR loaded");
-        assert!(sdr_file.path.to_string_lossy().ends_with("7c649c422f6208e4.pixel.dxil"));
-        assert!(!sdr_file.bindings.iter().any(layer_constants_binding));
-        assert!(sdr_file.wide.is_some());
-
-        let (hdr_map, _) = read_with_effects(&tmp, true, false, true, |_| None).unwrap();
-        let hdr_file = hdr_map.get(&("7c649c422f6208e4".to_owned(), "pixel")).expect("HDR loaded");
-        assert!(hdr_file.path.to_string_lossy().ends_with("7c649c422f6208e4.pixel.hdr.dxil"));
-        assert!(hdr_file.bindings.iter().any(layer_constants_binding));
-        assert!(hdr_file.wide.is_some(), "HDR replacement must attach 2M heap-2097152 variant");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn vignette_override_selects_composites_without_loading_hdr_output_helpers() {
-        let tmp = std::env::temp_dir().join(format!("larp_vignette_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let plain = "7c649c422f6208e4";
-        let translated = "04162eaed327d750";
-        let pq = "6c948c6e56430fb7";
-        for (hash, suffix, constants) in [
-            (plain, "", false),
-            (plain, ".hdr", true),
-            (plain, ".vignette", true),
-            (translated, ".hdr", true),
-            (pq, ".hdr", true),
-        ] {
-            std::fs::write(tmp.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(constants)).unwrap();
-        }
-        let (map, _) = read_with_effects(&tmp, false, true, false, |_| None).unwrap();
-        assert_eq!(map.len(), 1);
-        let file = &map[&(plain.to_owned(), "pixel")];
-        assert!(file.path.to_string_lossy().ends_with(".vignette.dxil"));
-        assert!(file.bindings.iter().any(layer_constants_binding));
-
-        let (map, _) = read_with_effects(&tmp, false, true, true, |_| None).unwrap();
-        assert_eq!(map.len(), 2);
-        assert!(is_hdr_replacement(&map[&(plain.to_owned(), "pixel")]));
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -2680,38 +2571,38 @@ mod hdr_replace_precedence_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The mod's programs are usable files for both heaps, a pixel one names the tables it reads though
+    /// its translation does not, and all take the mod's constants.
     #[test]
-    fn hdr_replacement_skips_packed_shifts_and_v1_table_abi_while_sdr_keeps_them() {
-        let tmp = std::env::temp_dir().join(format!("larp_hdr_abi_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("heap-2097152")).unwrap();
-
-        let sdr_bytes = minimal_pixel_dxil(false);
-        let hdr_bytes = minimal_pixel_dxil(true);
-        std::fs::write(tmp.join("6318f669e4f17d65.pixel.dxil"), &sdr_bytes).unwrap();
-        std::fs::write(tmp.join("6318f669e4f17d65.pixel.hdr.dxil"), &hdr_bytes).unwrap();
-        std::fs::write(tmp.join("heap-2097152").join("6318f669e4f17d65.pixel.dxil"), &sdr_bytes).unwrap();
-        std::fs::write(tmp.join("heap-2097152").join("6318f669e4f17d65.pixel.hdr.dxil"), &hdr_bytes).unwrap();
-        std::fs::write(tmp.join("packed_shifts.txt"), "6318f669e4f17d65
-").unwrap();
-        std::fs::write(tmp.join("v1_table_abi.txt"), "6318f669e4f17d65
-").unwrap();
-
-        let (sdr_map, _) = read_with_effects(&tmp, false, false, false, |_| None).unwrap();
-        let sdr_file = sdr_map.get(&("6318f669e4f17d65".to_owned(), "pixel")).expect("SDR loaded");
-        assert!(sdr_file.packed_shifts, "SDR replacement must honor packed_shifts.txt");
-        assert!(sdr_file.v1_table_abi, "SDR replacement must honor v1_table_abi.txt");
-        let sdr_wide = sdr_file.wide.as_deref().expect("SDR wide variant");
-        assert!(sdr_wide.packed_shifts && sdr_wide.v1_table_abi);
-
-        let (hdr_map, _) = read_with_effects(&tmp, true, false, true, |_| None).unwrap();
-        let hdr_file = hdr_map.get(&("6318f669e4f17d65".to_owned(), "pixel")).expect("HDR loaded");
-        assert!(!hdr_file.packed_shifts, "HDR replacement must not inherit packed_shifts.txt");
-        assert!(!hdr_file.v1_table_abi, "HDR replacement must not inherit v1_table_abi.txt");
-        let hdr_wide = hdr_file.wide.as_deref().expect("HDR wide variant");
-        assert!(!hdr_wide.packed_shifts && !hdr_wide.v1_table_abi);
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn the_renodx_mod_joins_the_folders_files() {
+        let mut files = HashMap::new();
+        for p in crate::renodx::all() {
+            let name = format!("{}.{}.dxil", p.hash, p.stage);
+            for code in [p.code, p.wide] {
+                let (key, file) = usable(&name, PathBuf::from(p.name), code.to_vec()).unwrap_or_else(|e| panic!("{}: {e}", p.name));
+                let layer: Vec<_> = file.bindings.iter().filter(|b| layer_constants_binding(b)).collect();
+                assert!(layer.iter().all(|b| (b.lower, b.upper) == (0, 0)), "{}", p.name);
+                assert!(file.bindings.iter().any(|b| binds_srv(b, SLOT_TABLES)), "{}", p.name);
+                files.insert(key, file);
+            }
+        }
+        let (hash, file) = files.iter().find(|((h, _), _)| h == "6318f669e4f17d65").map(|((h, _), f)| (h, f)).unwrap();
+        let dxil = file.bytes.to_vec();
+        let mut host = HostShader { stage: HwStage::Ps, dxil, ..super::sparse_layout_tests::dense_pixel_reading_17_then_9() };
+        host.root_srvs.clear();
+        host.flat_tables = vec![(0, 7), (1, 4)];
+        host.static_samplers = vec![larp_shader::emit::StaticSampler::from_words([0; 4]); 3];
+        apply_file(hash, "pixel", &mut host, file).expect("applied");
+        assert!(host.root_srvs.contains(&SLOT_TABLES) && host.root_srvs.contains(&SLOT_SHIFTS));
+        assert!(host.flat_tables.is_empty());
+        assert!(layer_constants(hash));
     }
+}
+
+/// An interface with nothing in it, for tests.
+#[cfg(test)]
+pub(crate) fn empty_host() -> HostShader {
+    HostShader { user_data: Vec::new(), root_srvs: Vec::new(), ..sparse_layout_tests::dense_pixel_reading_17_then_9() }
 }
 
 #[cfg(test)]

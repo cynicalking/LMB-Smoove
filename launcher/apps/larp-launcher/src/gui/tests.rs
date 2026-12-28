@@ -64,9 +64,10 @@ fn pixel(a: &AppState, x: f32, y: f32) -> [u8; 4] {
 }
 
 fn tab_active(a: &AppState, i: usize) -> bool {
-    let r = paint::tab_rects(0., 0.)[i];
-    let [red, green, _, _] = pixel(a, r.x + 8., r.y + r.h * 0.5);
-    green > 200 && red < 160
+    // The page in view has a bar at the left of its name.
+    let r = paint::tab_rects(paint::CANVAS_W - 1280., 0.)[i];
+    let [red, _, _, _] = pixel(a, r.x + 2., r.y + r.h * 0.5);
+    red > 200
 }
 
 struct Fake {
@@ -176,18 +177,18 @@ fn write_logs(root: &Path, name: &str, body: &str) -> Result<()> {
 fn settings_tabs_and_tools_highlight_on_each_view() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    assert_eq!(TABS.len(), 9);
-    for i in 0..9 {
+    assert_eq!(TABS.len(), 13);
+    for i in 0..13 {
         assert!(!parts(&a, NAV + i).is_empty(), "tab {i} missing");
     }
-    assert!(parts(&a, NAV + 9).is_empty());
-    assert!(tab_active(&a, 0) && !tab_active(&a, 7) && !tab_active(&a, 8));
-    click(&mut a, NAV + 7)?;
+    assert!(parts(&a, NAV + 13).is_empty());
+    assert!(tab_active(&a, 0) && !tab_active(&a, 11) && !tab_active(&a, 12));
+    click(&mut a, NAV + 11)?;
     assert_eq!(a.page, Page::Mods);
     frame(&mut a)?;
-    assert!(tab_active(&a, 7) && !tab_active(&a, 8));
+    assert!(tab_active(&a, 11) && !tab_active(&a, 12));
     for (id, page) in [
-        (NAV + 8, Page::Tools),
+        (NAV + 12, Page::Tools),
         (SHADERS, Page::Shader),
         (BACK, Page::Tools),
         (SAVES, Page::Saves),
@@ -198,10 +199,10 @@ fn settings_tabs_and_tools_highlight_on_each_view() -> Result<()> {
         click(&mut a, id)?;
         assert_eq!(a.page, page);
         frame(&mut a)?;
-        assert!(tab_active(&a, 8), "Tools tab dark on {page:?}");
-        assert!(!tab_active(&a, 0) && !tab_active(&a, 1) && !tab_active(&a, 7));
+        assert!(tab_active(&a, 12), "Tools tab dark on {page:?}");
+        assert!(!tab_active(&a, 0) && !tab_active(&a, 1) && !tab_active(&a, 11));
     }
-    for (i, page) in PAGES.iter().enumerate() {
+    for (i, (_, _, page)) in TABS.iter().enumerate() {
         click(&mut a, NAV + i as u32)?;
         assert_eq!(a.page, *page);
         frame(&mut a)?;
@@ -382,7 +383,7 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     finish_carry(&mut a)?;
 
     frame(&mut a)?;
-    click(&mut a, NAV + 8)?;
+    click(&mut a, NAV + 12)?;
     frame(&mut a)?;
     click(&mut a, SHADERS)?;
     frame(&mut a)?;
@@ -811,7 +812,7 @@ fn old_cache_cleanup_refuses_paths_the_launcher_does_not_own() -> Result<()> {
 fn dlc_dualsense_vodka_and_hdr_steps() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 6)?;
+    click(&mut a, NAV + 10)?;
     frame(&mut a)?;
     for name in ["ultimate_edition", "vice_city_pack"] {
         show(&mut a, name)?;
@@ -820,7 +821,7 @@ fn dlc_dualsense_vodka_and_hdr_steps() -> Result<()> {
     a.flush()?;
     let s = saved(&a)?;
     assert!(s.addons.ultimate_edition && s.addons.vice_city_pack);
-    click(&mut a, NAV + 3)?;
+    click(&mut a, NAV + 8)?;
     frame(&mut a)?;
     show(&mut a, "preset")?;
     a.activate(row_id("preset"), 1, None)?;
@@ -847,17 +848,14 @@ fn dlc_dualsense_vodka_and_hdr_steps() -> Result<()> {
         Some("ALT")
     );
     assert_eq!(s.controls.ds_speaker, !speaker);
-    click(&mut a, NAV + 2)?;
+    click(&mut a, NAV + 6)?;
     a.save_now("HDR off", |c| {
         c.display.hdr = false;
         Ok(())
     })?;
     show(&mut a, "hdr_peak_nits")?;
     assert!(parts(&a, row_id("hdr_peak_nits")).contains(&Part::SliderTrack));
-    show(&mut a, "hdr_brightness")?;
-    assert_eq!(a.value_label(key("hdr_brightness")), "1.00×");
-    a.activate(row_id("hdr_brightness"), 1, None)?;
-    assert_eq!(a.value_label(key("hdr_brightness")), "1.05×");
+    assert!(ROWS.iter().all(|row| row.key != "hdr_brightness"));
     Ok(())
 }
 
@@ -878,6 +876,7 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     a.http = Arc::new(CountingHttp(calls.clone()));
     a.smoke = false;
+    a.home = updater::Home::of("https://api.github.com/repos/someone/lmb-smoove/releases");
     assert!(a.cfg.ui.check_updates && a.release.is_some() && a.update_job.is_none());
     a.passive_update_check(Some(OsStr::new("1")));
     assert!(a.update_job.is_none());
@@ -887,7 +886,11 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
         let job = a.update_job.take().context("update check did not start")?;
         assert!(job.join().unwrap().is_err());
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // A copy that names no place for updates asks nobody, the original least of all.
+    a.home = None;
+    a.passive_update_check(None);
+    assert!(a.update_job.is_none());
     Ok(())
 }
 
@@ -988,11 +991,11 @@ fn focus_reloads_external_edits_or_asks() -> Result<()> {
 fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 2)?;
+    click(&mut a, NAV + 6)?;
     frame(&mut a)?;
     let rate = key("frame_rate");
     a.typing = Some((rate, "144".into()));
-    click(&mut a, NAV + 3)?;
+    click(&mut a, NAV + 8)?;
     a.flush()?;
     assert_eq!(saved(&a)?.display.frame_rate, 144);
     a.typing = Some((rate, "0".into()));
@@ -1253,6 +1256,7 @@ fn update_banner_offers_preserving_update_or_download() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     a.version = "v0.7.0".into();
+    a.home = updater::Home::of("https://api.github.com/repos/someone/lmb-smoove/releases");
     a.update = Some(updater::ReleaseInfo {
         tag: "v0.7.1".into(),
         version: "0.7.1".into(),
@@ -1270,7 +1274,7 @@ fn update_banner_offers_preserving_update_or_download() -> Result<()> {
     frame(&mut a)?;
     assert_eq!(
         click(&mut a, UPDATE_OPEN)?,
-        Action::Draft(format!("{RELEASES}/tag/v0.7.1"))
+        Action::Draft("https://github.com/someone/lmb-smoove/releases/tag/v0.7.1".into())
     );
     assert!(a.banners().iter().any(|b| {
         b.text.contains("v0.7.0 → v0.7.1 available")
@@ -1325,7 +1329,7 @@ fn setup_lists_titles_and_recommends_for_vram() -> Result<()> {
 fn tools_open_files_and_folders() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 8)?;
+    click(&mut a, NAV + 12)?;
     frame(&mut a)?;
     let Action::Open(path) = click(&mut a, LMB_FILE)? else {
         bail!("lmb.toml not opened")
@@ -1347,7 +1351,7 @@ fn snapshots_show_time_and_summary_not_ids() -> Result<()> {
     let mut a = app(d.path())?;
     a.preset(0)?;
     a.preset(4)?;
-    click(&mut a, NAV + 8)?;
+    click(&mut a, NAV + 12)?;
     frame(&mut a)?;
     click(&mut a, HISTORY)?;
     assert!(!a.snapshots.is_empty());
@@ -1386,7 +1390,7 @@ fn disabled_row_click_only_focuses_and_stale_frame_is_rejected() -> Result<()> {
             .insert("LARP_HDR_PAPER_WHITE".into(), "203".into());
         Ok(())
     })?;
-    click(&mut a, NAV + 2)?;
+    click(&mut a, NAV + 6)?;
     let name = "hdr_paper_white";
     show(&mut a, name)?;
     let id = row_id(name);
@@ -1659,7 +1663,7 @@ fn achievements_page_navigation_settings_import_reset_and_gamepad_parity() -> Re
     frame(&mut a)?;
 
     // Top bar stays strictly 6 tabs
-    assert_eq!(TABS.len(), 9);
+    assert_eq!(TABS.len(), 13);
 
     // Home Trophy pill navigates directly to Page::Achievements
     click(&mut a, HOME_ACHIEVEMENTS_PILL)?;
@@ -1834,16 +1838,14 @@ fn startup_update_check_silent_offline_and_tools_overlay_controls() -> Result<()
     let mut a = app(d.path())?;
     a.version = "v0.7.0".into();
     a.smoke = false;
+    let api = "https://api.github.com/repos/someone/lmb-smoove/releases";
+    a.home = updater::Home::of(api);
 
     // 1. Offline startup check fails silently into subtle status text (no scary toast).
     a.message.clear();
     a.until = 0.;
     a.http = Arc::new(MapHttp(larp_settings::Map::from([
-        (updater::DEFAULT_RELEASE_API.into(), Err("offline".into())),
-        (
-            updater::DEFAULT_FALLBACK_RELEASE_API.into(),
-            Err("offline".into()),
-        ),
+        (api.into(), Err("offline".into())),
     ])));
     a.passive_update_check(None);
     finish_update_check(&mut a)?;
@@ -1851,12 +1853,12 @@ fn startup_update_check_silent_offline_and_tools_overlay_controls() -> Result<()
     assert!(a.message.is_empty());
     assert_eq!(a.update_status_line(), "Offline · update check unavailable");
 
-    // 2. Manual "Check for Updates" from Tools discovers v0.7.1 via GTA HUB fallback.
+    // 2. Manual "Check for Updates" from Tools discovers v0.7.1.
     let release_json = br#"[{
         "tag_name": "v0.7.1",
         "draft": false,
         "prerelease": false,
-        "html_url": "https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.7.1",
+        "html_url": "https://github.com/someone/lmb-smoove/releases/tag/v0.7.1",
         "body": "Performance and auto-update fixes",
         "assets": [
             {"name": "LarpMoreBetter-v0.7.1.zip", "browser_download_url": "https://git.gtahub.st/dl/lmb-071.zip"},
@@ -1864,14 +1866,7 @@ fn startup_update_check_silent_offline_and_tools_overlay_controls() -> Result<()
         ]
     }]"#;
     a.http = Arc::new(MapHttp(larp_settings::Map::from([
-        (
-            updater::DEFAULT_RELEASE_API.into(),
-            Err("HTTP 403 rate limit".into()),
-        ),
-        (
-            updater::DEFAULT_FALLBACK_RELEASE_API.into(),
-            Ok(release_json.to_vec()),
-        ),
+        (api.into(), Ok(release_json.to_vec())),
     ])));
     a.goto(Page::Tools);
     frame(&mut a)?;
@@ -1996,22 +1991,19 @@ fn gui_update_apply_downloads_verifies_sha256_and_preserves_user_files() -> Resu
 }
 
 #[test]
-fn hdr_defaults_display_auto_edid_and_vanilla_without_clamping_zero() -> Result<()> {
+fn hdr_defaults_display_auto_edid_and_photopic_drt_without_clamping_zero() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    assert_eq!(a.cfg.display.hdr_tonemap, "vanilla");
+    assert_eq!(a.cfg.display.hdr_tonemap, "photopic_drt");
     assert_eq!(a.cfg.display.hdr_peak_nits, 0);
     assert_eq!(a.cfg.display.hdr_paper_white, 203);
     assert_eq!(a.value_label(key("hdr_peak_nits")), "Auto (EDID)");
-    assert_eq!(a.value_label(key("hdr_tonemap")), "Vanilla (Game)");
+    assert_eq!(a.value_label(key("hdr_tonemap")), "PhotopicDRT (Default)");
     assert_eq!(a.value_label(key("hdr_paper_white")), "203 nits");
 
-    // Legacy "game" value also renders cleanly as Vanilla (Game).
-    a.cfg.display.hdr_tonemap = "game".into();
-    assert_eq!(a.value_label(key("hdr_tonemap")), "Vanilla (Game)");
+    assert_eq!(ROWS[key("hdr_tonemap")].label("vanilla"), "Vanilla (Game)");
 
     // Enable HDR, step peak up to 100 and back down to 0, save, and verify 0 persists unclamped.
-    a.cfg.display.hdr_tonemap = "vanilla".into();
     a.goto(Page::Display);
     show(&mut a, "hdr")?;
     click(&mut a, row_id("hdr"))?;
@@ -2025,7 +2017,7 @@ fn hdr_defaults_display_auto_edid_and_vanilla_without_clamping_zero() -> Result<
     a.flush()?;
     let disk = saved(&a)?;
     assert_eq!(disk.display.hdr_peak_nits, 0);
-    assert_eq!(disk.display.hdr_tonemap, "vanilla");
+    assert_eq!(disk.display.hdr_tonemap, "photopic_drt");
     assert_eq!(disk.display.hdr_paper_white, 203);
     Ok(())
 }
@@ -2034,8 +2026,11 @@ fn hdr_defaults_display_auto_edid_and_vanilla_without_clamping_zero() -> Result<
 fn preset_and_external_overrides_persist_across_reopen_setup_and_saves() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    a.hw.dedicated_mib = Some(32 * 1024); // 5090 -> recommends High-End PC
-    assert_eq!(a.recommended(), 4);
+    a.hw.dedicated_mib = Some(32 * 1024); // 5090 -> recommends It's Over
+    assert_eq!(BUILTIN_PRESETS[a.recommended()].name, "high_end_pc");
+    a.hw.dedicated_mib = Some(16 * 1024); // its texture budget alone is 16 GB
+    assert_eq!(BUILTIN_PRESETS[a.recommended()].name, "ps5_pro");
+    a.hw.dedicated_mib = Some(32 * 1024);
 
     // Template selection persists as a label while settings are copied into the document.
     click(&mut a, PRESET)?;
@@ -2176,11 +2171,12 @@ fn task4_sync_interval_hdr_1nit_tonemappers_and_classic_overlay_schema() -> Resu
     assert_eq!(a.cfg.ui.panel_corner, "top-right");
     assert!(a.cfg.ui.shader_toast);
 
-    // 1. HDR 1-nit paper white stepping (203 -> 204 -> 203) and RenoDX / PsychoV choices visible.
+    // 1. HDR 1-nit paper white stepping (203 -> 204 -> 203) and the RenoDX mod's tone mappers visible.
     let tonemappers = ROWS[key("hdr_tonemap")].choices();
-    for token in ["vanilla", "renodrt", "renodx", "psychov"] {
-        assert!(tonemappers.iter().any(|(choice, _)| choice == token));
-    }
+    assert_eq!(
+        tonemappers.iter().map(|(choice, _)| choice.as_ref()).collect::<Vec<&str>>(),
+        ["photopic_drt", "vanilla", "vanilla_plus", "psychov", "sdr", "off"]
+    );
     a.goto(Page::Display);
     frame(&mut a)?;
     show(&mut a, "hdr")?;
@@ -2375,7 +2371,7 @@ fn a_built_in_dlc_listed_in_extra_ids_turns_off_from_home_and_pre_launch() -> Re
     drop(a);
     let mut a = reopened_at_home(d.path())?;
     assert!(a.home_dlc_owned(HOME_DLC_ULTIMATE) && !a.cfg.addons.ultimate_edition);
-    click(&mut a, NAV + 6)?;
+    click(&mut a, NAV + 10)?;
     frame(&mut a)?;
     show(&mut a, "ultimate_edition")?;
     click(&mut a, row_id("ultimate_edition"))?;
@@ -2414,16 +2410,6 @@ fn home_dlc_chips_toggle_addons_and_recomplauncher_manifest_is_valid() -> Result
     let owned = disk.owned_addon_ids();
     assert!(owned.contains(&larp_settings::lmb_config::ADDON_ULTIMATE_EDITION.to_string()));
     assert!(owned.contains(&larp_settings::lmb_config::ADDON_VICE_CITY_PACK.to_string()));
-
-    // Verify official recomplauncher.json at workspace root (#148)
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recomplauncher.json");
-    let raw = fs::read(&manifest_path).context("recomplauncher.json missing at workspace root")?;
-    let json: serde_json::Value = larp_settings::parse(&raw)?;
-    assert_eq!(json["format"], 1);
-    assert_eq!(json["repo"], "larp-more-better/larp-more-better");
-    assert_eq!(json["start"]["program"][0], "larp-launcher.exe");
-    assert_eq!(json["start"]["args"][0], "--play");
-    assert!(json["saves"].as_array().is_some_and(|s| !s.is_empty()));
     Ok(())
 }
 
@@ -2437,7 +2423,7 @@ fn preset_import_export_custom_exe_bypass_and_portable_cache_work_end_to_end() -
     let src_cache = a.cache_dir();
     fs::create_dir_all(&src_cache)?;
     fs::write(src_cache.join("pack.data"), vec![7u8; 4096])?;
-    click(&mut a, NAV + 8)?;
+    click(&mut a, NAV + 12)?;
     frame(&mut a)?;
     assert_eq!(a.cache_bytes, 4096);
 
@@ -2515,7 +2501,6 @@ fn settings_search_bar_filters_across_sections_by_label_key_help_and_clears() ->
     a.hw.vendor = Some(0x10de);
     a.hw.gpu = Some("NVIDIA GeForce RTX 5090".into());
     click(&mut a, NAV + 1)?; // Graphics
-    assert!(!a.raw_tweaks);
     frame(&mut a)?;
 
     // Zero-friction direct typing starts filtering and finds rows across sections (including collapsed Advanced & Display)

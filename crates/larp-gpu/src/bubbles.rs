@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-pub(super) const BUDGET_WORDS: usize = 10;
+pub(super) const BUDGET_WORDS: usize = 11;
 
 pub(super) fn budget_zero_at_close() -> bool {
     #[cfg(test)]

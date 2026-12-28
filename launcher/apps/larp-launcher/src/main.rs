@@ -237,13 +237,10 @@ fn report_test(root: &Path) -> Result<()> {
         canaries: &["PRIVACY_CANARY"],
         hardware: Some(&hw),
     })?;
-    let url = report::issue_url("v0.7.0", 0x887a0006)?;
-    ensure!(url.len() <= 1800);
     println!(
-        "PASS report file={} bytes={} privacy=ok url_bytes={}",
+        "PASS report file={} bytes={} privacy=ok",
         path.file_name().unwrap().to_string_lossy(),
-        path.metadata()?.len(),
-        url.len()
+        path.metadata()?.len()
     );
     Ok(())
 }
@@ -407,7 +404,7 @@ fn main() -> ExitCode {
                         "Could not start the game.\n\n{e:#}\n\nSee logs/play.log.err for details."
                     )
                 } else {
-                    format!("Could not open LMB Launcher.\n\n{e:#}")
+                    format!("Could not open LMB Smoove.\n\n{e:#}")
                 };
                 if let Ok(path) = env::current_exe()
                     && let Some(root) = path.parent()
@@ -424,7 +421,7 @@ fn main() -> ExitCode {
                         let _ = MessageBoxW(
                             None,
                             &HSTRING::from(message),
-                            w!("LMB Launcher"),
+                            w!("LMB Smoove"),
                             MB_OK | MB_ICONERROR,
                         );
                     }

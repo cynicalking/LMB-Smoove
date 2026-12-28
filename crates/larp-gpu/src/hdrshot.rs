@@ -1,47 +1,27 @@
-//! HDR screenshots for the launcher's HDR calibration (F11 in play): the scene before the tone mapping,
-//! saved so that the launcher can tone map it again with any calibration, live, as the game would.
-//!
-//! The tone mapping's replacement (`7c649c422f6208e4.pixel.hdr.hlsl`) draws, while a shot is taken, the
-//! scene it would tone map instead of its picture: tone mapper 10 the ungraded scene, 11 the scene through
-//! the game's own grade (the two the grade strength blends), each times [`SCALE`] nits, with a marker in
-//! the top left corner so the frame that shows it is known. The picture before the interface planes (the
-//! HUD-less one) is read back at the present, decoded (PQ, BT.2020) to the tone mapping's own units (AP1,
-//! 1.0 the paper white) and, both read, saved as `<LARP_HDR_SHOTS>\hdr-<unix seconds>.lhdr`:
+//! HDR screenshots (F11 in play), and the picture before the interface for an HDR calibration outside the
+//! game: the HUD-less picture read back at the present, decoded (PQ, BT.2020) to AP1 with 1.0 at the
+//! game's brightness, saved as `<LARP_HDR_SHOTS>\hdr-<unix seconds>.lhdr`:
 //!
 //! - `LHDR` and the version (u32, 1), the width and height (u32), the paper white and peak in nits at the
 //!   shot (f32, as the settings stood);
-//! - the ungraded scene, then the graded one: width x height x RGB, half floats, rows top first.
+//! - the picture twice (the format has room for one before and one after the game's grade): width x height
+//!   x RGB, half floats, rows top first.
 //!
-//! The two marked frames flash on the screen. Only where the tone mapping runs (HDR on, the tone mapper
-//! not off, at the start) and the picture is HDR10.
-//!
-//! Before them, the same press saves the frame as it is shown (the HUD in it, the tone mapping as set) to
+//! Before it, the same press saves the frame as it is shown (the HUD in it, the tone mapping as set) to
 //! `LARP_SCREENSHOTS` as `larp <date> <time>`: in HDR a `.jxr` (JPEG XR, scRGB half floats, as Windows'
 //! Game Bar saves HDR captures: Photos, browsers and editors show it in HDR) and a `.png` tone mapped to SDR
 //! beside it; in SDR the `.png` alone.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// Nits per unit of the scene in a shot's frames (the scene's brightest, some 100 units, fits PQ's 10,000).
-const SCALE: f32 = 100.0;
 /// The widest a saved shot is (it is shrunk by a whole factor to fit).
 const MAX_WIDTH: u32 = 1280;
-/// Frames a shot waits for its marked frames before falling back to a direct HUD-less capture.
-const PATIENCE: u32 = 30;
-
-/// 0 none, 3 the frame as shown wanted (the screenshot), 1 the ungraded marked scene,
-/// 2 the graded marked scene, 4 a direct unmarked HDR10 HUD-less calibration capture.
+/// 0 none, 3 the frame as shown wanted (the screenshot), 4 the picture before the interface.
 static STAGE: AtomicU8 = AtomicU8::new(0);
-static WAITED: AtomicU32 = AtomicU32::new(0);
-/// The ungraded scene, read (width, height, RGB).
-static FIRST: Mutex<Option<(u32, u32, Vec<f32>)>> = Mutex::new(None);
-/// Fallback HUD-less HDR10 frame captured while waiting for a shader marker (#94),
-/// saved if the active composite variant does not emit the calibration marker.
-static FALLBACK: Mutex<Option<(u32, u32, Vec<f32>)>> = Mutex::new(None);
 
 fn non_empty_path(v: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
     let v = v?;
@@ -168,38 +148,21 @@ pub fn key() {
     if STAGE.load(Relaxed) != 0 {
         return;
     }
-    WAITED.store(0, Relaxed);
-    *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     STAGE.store(3, Relaxed);
 }
 
-/// After the screenshot: arm the calibration capture whenever HDR or tone mapping
-/// is active and a calibration folder can be resolved (#94).
+/// After the screenshot: arm the calibration capture where the picture is HDR10 and a calibration
+/// folder can be resolved (#94).
 fn calibration_next() {
-    let tonemap = crate::tonemap::wanted();
-    let hdr = crate::hdr::hdr_active();
-    let dir = folder();
-    if dir.is_none() {
-        STAGE.store(0, Relaxed);
-        if tonemap || hdr {
-            tracing::warn!(
-                tonemap,
-                hdr,
-                "HDR calibration screenshot: skipped; neither LARP_HDR_SHOTS nor LARP_SCREENSHOTS is set"
-            );
-        }
-        return;
-    }
-    if tonemap {
-        STAGE.store(1, Relaxed);
-        tracing::info!("HDR screenshot: capturing scene for the launcher's HDR calibration (two frames flash)");
-    } else if hdr {
-        STAGE.store(4, Relaxed);
-        tracing::info!("HDR screenshot: capturing direct HUD-less HDR10 frame for the launcher's HDR calibration");
+    let next = if !crate::hdr::hdr_active() {
+        0
+    } else if folder().is_none() {
+        tracing::warn!("HDR calibration screenshot: skipped; neither LARP_HDR_SHOTS nor LARP_SCREENSHOTS is set");
+        0
     } else {
-        STAGE.store(0, Relaxed);
-    }
+        4
+    };
+    STAGE.store(next, Relaxed);
 }
 
 /// One present's read-back decision, taken once before its list is chosen: a shot or a bug bundle
@@ -237,7 +200,7 @@ pub(crate) fn decide(stage: u8, wanted: bool, arm: &crate::bug_bundle::Arm) -> R
     let (bundle_gen, bundle_slot) = arm.wants_burst();
     Reads {
         now: wanted || stage != 0,
-        scene: matches!(stage, 1 | 2 | 4),
+        scene: stage == 4,
         shot: stage == 3,
         bundle_gen,
         bundle_slot,
@@ -247,15 +210,6 @@ pub(crate) fn decide(stage: u8, wanted: bool, arm: &crate::bug_bundle::Arm) -> R
 /// This present's read-back decision, `wanted` when the frame is saved or listed.
 pub(crate) fn reads(wanted: bool) -> Reads {
     decide(STAGE.load(Relaxed), wanted, &crate::bug_bundle::ARM)
-}
-
-/// The tone mapper the replacement draws with while a shot is taken.
-pub(crate) fn tone_mapper() -> Option<f32> {
-    match STAGE.load(Relaxed) {
-        1 => Some(10.0),
-        2 => Some(11.0),
-        _ => None,
-    }
 }
 
 fn pq_to_nits(v: f32) -> f32 {
@@ -281,17 +235,12 @@ fn to_scene_scaled(word: u32, scale: f32) -> [f32; 3] {
     BT2020_TO_AP1.map(|row| (row[0] * c[0] + row[1] * c[1] + row[2] * c[2]) * inv)
 }
 
-fn to_scene(word: u32) -> [f32; 3] {
-    to_scene_scaled(word, SCALE)
-}
-
 fn downsample_hdr10(
     rows: &[u8],
     width: u32,
     height: u32,
     pitch: usize,
     scale: f32,
-    mask_corner: bool,
 ) -> (u32, u32, Vec<f32>) {
     let word = |x: u32, y: u32| {
         let at = y as usize * pitch + x as usize * 4;
@@ -300,19 +249,12 @@ fn downsample_hdr10(
     let k = width.div_ceil(MAX_WIDTH).max(1);
     let (w, h) = (width / k, height / k);
     let mut out = Vec::with_capacity((w * h * 3) as usize);
-    let fallback_corner = width > 4 && height > 4;
     for y in 0..h {
         for x in 0..w {
             let mut sum = [0.0f32; 3];
             for dy in 0..k {
                 for dx in 0..k {
-                    let (px, py) = (x * k + dx, y * k + dy);
-                    let sample = if mask_corner && fallback_corner && px < 4 && py < 4 {
-                        word(4, 4)
-                    } else {
-                        word(px, py)
-                    };
-                    let c = to_scene_scaled(sample, scale);
+                    let c = to_scene_scaled(word(x * k + dx, y * k + dy), scale);
                     for i in 0..3 {
                         sum[i] += c[i];
                     }
@@ -325,92 +267,37 @@ fn downsample_hdr10(
 }
 
 pub(crate) fn active_hdr_nits() -> (f32, f32) {
-    let values = crate::tonemap::constants();
-    let game_nits = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]).max(80.0);
-    let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]).max(game_nits);
-    (game_nits, peak)
+    let game_nits = crate::renodx::value(crate::renodx::Field::GameNits).max(80.0);
+    (game_nits, crate::renodx::peak_in_use().max(game_nits))
 }
 
 /// Takes the picture read back at a present (the copy done), if a shot waits for it.
 #[inline(never)]
 pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
-    let stage = STAGE.load(Relaxed);
-    if !matches!(stage, 1 | 2 | 4) {
+    if STAGE.load(Relaxed) != 4 {
         return;
     }
+    STAGE.store(0, Relaxed);
     let f = footprint.Footprint;
     if !is_hdr10_format(f.Format) {
-        STAGE.store(0, Relaxed);
-        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
         tracing::warn!(format = f.Format.0, "HDR screenshot: not taken; the picture is not HDR10");
         return;
     }
     let (game_nits, peak) = active_hdr_nits();
-    if stage != 4 && WAITED.fetch_add(1, Relaxed) > PATIENCE {
-        STAGE.store(0, Relaxed);
-        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(fb) = FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            tracing::info!(
-                "HDR screenshot: shader calibration marker not seen after {PATIENCE} frames; saving direct HUD-less HDR10 fallback (#94)"
-            );
-            std::thread::spawn(move || save(fb.clone(), fb, game_nits, peak));
-        } else {
-            tracing::warn!("HDR screenshot: not taken; the tone mapping did not draw the scene (a menu or a loading screen?)");
-        }
-        return;
-    }
     let mut data = std::ptr::null_mut();
-    let need_fallback = stage == 1 && FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).is_none();
     // SAFETY: the copy finished (the present's list is waited for when read back); the mapping spans the
     // footprint's rows.
-    let (image, fallback) = unsafe {
+    let image = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
-        let result = if stage == 4 {
-            (Some(downsample_hdr10(rows, f.Width, f.Height, pitch, game_nits, false)), None)
-        } else {
-            let marker_word = if f.Width > 1 && f.Height > 1 {
-                let at = pitch + 4;
-                u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
-            } else {
-                0
-            };
-            // The marker: red for the ungraded scene, blue for the graded (some 1,000 nits).
-            let m = to_scene(marker_word);
-            let marked = if stage == 1 { m[0] > 5.0 && m[2] < 1.0 } else { m[2] > 5.0 && m[0] < 1.0 };
-            if marked {
-                (Some(downsample_hdr10(rows, f.Width, f.Height, pitch, SCALE, true)), None)
-            } else if need_fallback {
-                (None, Some(downsample_hdr10(rows, f.Width, f.Height, pitch, game_nits, false)))
-            } else {
-                (None, None)
-            }
-        };
+        let image = downsample_hdr10(rows, f.Width, f.Height, pitch, game_nits);
         buffer.Unmap(0, None);
-        result
+        image
     };
-    if let Some(fb) = fallback {
-        *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(fb);
-    }
-    let Some(image) = image else { return };
-    if stage == 4 {
-        STAGE.store(0, Relaxed);
-        std::thread::spawn(move || save(image.clone(), image, game_nits, peak));
-        return;
-    }
-    if stage == 1 {
-        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = Some(image);
-        STAGE.store(2, Relaxed);
-        return;
-    }
-    STAGE.store(0, Relaxed);
-    *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let Some(first) = FIRST.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    std::thread::spawn(move || save(first, image, game_nits, peak));
+    std::thread::spawn(move || save(image.clone(), image, game_nits, peak));
 }
 
 fn half(v: f32) -> u16 {
@@ -621,9 +508,7 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
         buffer.Unmap(0, None);
         v
     };
-    let values = crate::tonemap::constants();
-    let paper = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]).max(80.0);
-    let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]).max(paper);
+    let (paper, peak) = active_hdr_nits();
     if std::thread::Builder::new().name("screenshot".into()).spawn(move || {
         let Some(dir) = shots_folder() else {
             publish_screenshot(ScreenshotNotice::Failed(Line::format(format_args!("No screenshot folder (LARP_SCREENSHOTS)"))));
@@ -773,7 +658,7 @@ mod tests {
         for _ in 0..4 {
             rows.extend_from_slice(&pq_word.to_le_bytes());
         }
-        let img = downsample_hdr10(&rows, 2, 2, 8, 203.0, false);
+        let img = downsample_hdr10(&rows, 2, 2, 8, 203.0);
         assert_eq!((img.0, img.1), (2, 2));
         assert_eq!(img.2.len(), 12);
         for &c in &img.2 {

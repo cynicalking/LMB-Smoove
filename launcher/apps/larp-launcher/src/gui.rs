@@ -11,8 +11,9 @@ use larp_settings::{
 };
 use larp_settings_core::{
     pipeline::EffectivePipeline,
+    guide::State,
     presets::{self, BUILTIN_PRESETS, Preset},
-    registry::{SearchHit, SurfaceFilter, search_settings},
+    registry::SearchHit,
     toml::LmbDoc,
 };
 use larp_ui::{
@@ -40,6 +41,7 @@ mod desktop;
 mod launching;
 mod legacy_cache;
 mod mods_view;
+mod opti;
 mod paint;
 mod rows;
 pub mod smoke;
@@ -51,28 +53,23 @@ use launching::{Fix, Launch, Outcome};
 use mods_view::ModFilter;
 use rows::{Kind, ROWS, Section};
 
-const TABS: [&str; 9] = [
-    "Home",
-    "Graphics",
-    "Display & HDR",
-    "Controls",
-    "Overlay & HUD",
-    "Experimental",
-    "Pre-Launch",
-    "Mods",
-    "Tools",
+/// The pages of the side menu, in its order; `Some` begins a group of them.
+const TABS: [(Option<&str>, &str, Page); 13] = [
+    (None, "Home", Page::Home),
+    (Some("PICTURE"), "Upscaling & frames", Page::Graphics),
+    (None, "Shadows", Page::Shadows),
+    (None, "Light & reflections", Page::Lighting),
+    (None, "World detail", Page::World),
+    (None, "Effects", Page::Effects),
+    (None, "Display & HDR", Page::Display),
+    (None, "Advanced engine", Page::Experimental),
+    (Some("GAME"), "Controls", Page::Controls),
+    (None, "Overlay & menus", Page::Overlay),
+    (None, "Game & sound", Page::PreLaunch),
+    (Some("MORE"), "Mods", Page::Mods),
+    (None, "Tools", Page::Tools),
 ];
-const PAGES: [Page; TABS.len()] = [
-    Page::Home,
-    Page::Graphics,
-    Page::Display,
-    Page::Controls,
-    Page::Overlay,
-    Page::Experimental,
-    Page::PreLaunch,
-    Page::Mods,
-    Page::Tools,
-];
+
 const PLAY: u32 = 1;
 const NEXT: u32 = 2;
 const BROWSE: u32 = 3;
@@ -96,7 +93,8 @@ const DESKTOP: u32 = 53;
 const INCLUDE_SAVE: u32 = 54;
 const CACHE_PICK: u32 = 55;
 const CACHE_RESET: u32 = 56;
-const RAW_TOGGLE: u32 = 57;
+const OPTI_FILE: u32 = 57;
+const GO_FRAMES: u32 = 58;
 const EXT_RELOAD: u32 = 60;
 const EXT_KEEP: u32 = 61;
 const MIG_DISMISS: u32 = 62;
@@ -131,7 +129,7 @@ const MOD_OPEN_ROOT: u32 = 91;
 const MOD_CLEAN_LAUNCH: u32 = 92;
 const MOD_FILTER_BASE: u32 = 93;
 const ROW: u32 = 100;
-const TITLE: u32 = 300;
+const TITLE: u32 = 480;
 const RESTORE: u32 = 500;
 const PAGE_SIZE: usize = 7;
 const GUARD: u32 = 600;
@@ -180,13 +178,17 @@ const MFG_DOWNLOAD: u32 = 2080;
 const ACH_ITEM_BASE: u32 = 2100;
 const CHOICE: u32 = 2700;
 const TEMPLATE: u32 = 3000;
-const RELEASES: &str = "https://github.com/larp-more-better/larp-more-better/releases";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Page {
     Setup(u8),
     Home,
+    /// Upscaling and frame generation.
     Graphics,
+    Shadows,
+    Lighting,
+    World,
+    Effects,
     Display,
     Controls,
     Mods,
@@ -196,7 +198,9 @@ pub(crate) enum Page {
     Saves,
     Snapshots,
     Overlay,
+    /// The engine's own fine controls.
     Experimental,
+    /// Start, sound and memory.
     PreLaunch,
     Launching,
     Crash,
@@ -206,17 +210,21 @@ impl Page {
         match self {
             Self::Achievements => Self::Home.tab(),
             Self::Shader | Self::Saves | Self::Snapshots => Self::Tools.tab(),
-            page => PAGES.iter().position(|candidate| *candidate == page),
+            page => TABS.iter().position(|(_, _, candidate)| *candidate == page),
         }
     }
     fn section(self) -> Option<Section> {
         Some(match self {
             Self::Graphics => Section::Core,
+            Self::Shadows => Section::Shadows,
+            Self::Lighting => Section::Lighting,
+            Self::World => Section::World,
+            Self::Effects => Section::Effects,
             Self::Display => Section::Display,
             Self::Controls => Section::Controls,
             Self::Overlay => Section::Overlay,
-            Self::Experimental => Section::Advanced,
-            Self::PreLaunch => Section::PreLaunch,
+            Self::Experimental => Section::Engine,
+            Self::PreLaunch => Section::Game,
             _ => return None,
         })
     }
@@ -227,6 +235,10 @@ impl Page {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Item {
     Head(Section),
+    /// The heading of a page's next group.
+    Group(&'static str),
+    /// Who makes the frames between; `true` with the way back.
+    Frames(bool),
     Row(usize),
     Preset(usize),
     Choice(usize, usize),
@@ -393,7 +405,13 @@ pub struct AppState {
     mode: InputMode,
     scroll: f32,
     scroll_max: f32,
-    raw_tweaks: bool,
+    /// Who makes the frames between, as OptiScaler's files say.
+    frames: opti::Frames,
+    /// This is LMB Smoove and no official build: an official one is named, never put in its place.
+    /// This build's own version, where the copy has one; `version` is LMB's.
+    build: String,
+    /// Where newer versions of this build come from.
+    home: Option<updater::Home>,
     reveal: bool,
     typing: Option<(usize, String)>,
     settings_search: String,
@@ -446,9 +464,10 @@ pub struct AppState {
     alternate: Option<Image>,
     pub home_bg: bool,
     pub bg_revision: u64,
-    sources: Option<(Option<image::DynamicImage>, Option<image::DynamicImage>)>,
+    sources: Option<Option<image::DynamicImage>>,
+    /// The portrait and the badge.
+    pictures: Option<(image::RgbaImage, image::RgbaImage)>,
     custom_art: bool,
-    logo_art: bool,
     pub live_resize: bool,
     resampled: bool,
     springs: std::collections::HashMap<u32, Spring>,
@@ -526,6 +545,7 @@ impl AppState {
     pub(crate) fn open_with(root: &Path, art: PathBuf, smoke: bool, http: Http) -> Result<Self> {
         let real_root = legacy_cache::real_directory(root);
         let root = core::resolved_root(root)?;
+        let frames = opti::Frames::read(&root);
         #[cfg(windows)]
         let (verified, probe) = match nv_heap::open(&root) {
             Ok((release, probe)) => (Ok(release), probe),
@@ -622,7 +642,9 @@ impl AppState {
             mode: InputMode::Pointer,
             scroll: 0.,
             scroll_max: 0.,
-            raw_tweaks: false,
+            frames,
+            build: String::new(),
+            home: None,
             reveal: false,
             typing: None,
             settings_search: String::new(),
@@ -676,7 +698,7 @@ impl AppState {
             bg_revision: 0,
             sources: None,
             custom_art: false,
-            logo_art: false,
+            pictures: None,
             live_resize: false,
             resampled: true,
             springs: Default::default(),
@@ -706,6 +728,7 @@ impl AppState {
             s.cleanup.scan(s.root.clone(), r);
         }
         s.check_steam();
+        s.read_own_version();
         s.passive_update_check(std::env::var_os(updater::EXTERNAL_UPDATER_VAR).as_deref());
         #[cfg(windows)]
         if !smoke
@@ -939,6 +962,14 @@ impl AppState {
         }
     }
 
+    fn read_own_version(&mut self) {
+        self.home = updater::home(&self.root);
+        self.build = discover::read_version_manifest(&self.root)
+            .ok()
+            .and_then(|m| m.build)
+            .unwrap_or_default();
+    }
+
     fn start_update_check(&mut self, manual: bool) {
         if self.update_job.is_some() {
             if manual {
@@ -946,12 +977,14 @@ impl AppState {
             }
             return;
         }
-        let http = self.http.clone();
-        let version = if self.version.trim().is_empty() {
-            updater::installed_version(&self.root)
-        } else {
-            self.version.clone()
+        let Some(home) = self.home.clone() else {
+            if manual {
+                self.toast("This copy names no place for updates".into(), None);
+            }
+            return;
         };
+        let http = self.http.clone();
+        let version = self.own_version();
         let channel = updater::UpdateChannel::parse(&self.cfg.updates.channel);
         let skipped = self.cfg.updates.skipped_version.clone();
         self.update_check_manual = manual;
@@ -967,8 +1000,8 @@ impl AppState {
             };
             updater::check_for_updates_with_options(
                 &version,
-                updater::DEFAULT_RELEASE_API,
-                Some(updater::DEFAULT_FALLBACK_RELEASE_API),
+                &home.api,
+                None,
                 &opts,
                 &*http,
             )
@@ -980,11 +1013,24 @@ impl AppState {
         }
     }
 
+    /// This build's version; LMB's where the copy has none of its own.
+    fn own_version(&self) -> String {
+        [&self.build, &self.version]
+            .into_iter()
+            .find(|v| !v.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| updater::installed_build(&self.root))
+    }
+
     pub(crate) fn update_status_line(&self) -> String {
         match &self.update_check_state {
+            UpdateCheckState::Idle if self.home.is_none() => format!(
+                "Installed {}",
+                updater::format_display_version(&self.own_version())
+            ),
             UpdateCheckState::Idle => format!(
                 "Installed {} · {}",
-                updater::format_display_version(&self.version),
+                updater::format_display_version(&self.own_version()),
                 updater::UpdateChannel::parse(&self.cfg.updates.channel).label()
             ),
             UpdateCheckState::Checking => "Checking for updates…".into(),
@@ -1248,14 +1294,17 @@ impl AppState {
         self.presets.iter().position(|preset| preset.name == name)
     }
     fn recommended(&self) -> usize {
-        let key = preflight::recommended_profile_for_vram(self.hw.dedicated_mib);
-        match key {
-            "ps5-pro" => 0,
-            "series-s" => 2,
-            "low-spec" | "low-end" => 3,
-            "high-end" => 4,
-            _ => 1,
-        }
+        let name = match preflight::recommended_profile_for_vram(self.hw.dedicated_mib) {
+            "ps5-pro" => "ps5_pro",
+            "series-s" => "series_s",
+            "low-spec" | "low-end" => "low_spec_8gb",
+            "high-end" => "high_end_pc",
+            _ => "series_x",
+        };
+        BUILTIN_PRESETS
+            .iter()
+            .position(|preset| preset.name == name)
+            .unwrap_or(0)
     }
     fn apply_template(&mut self, preset: &Preset) -> Result<()> {
         let name = preset_library::display_name(&preset.name);
@@ -1288,7 +1337,7 @@ impl AppState {
         }
     }
     fn visible(&self, i: usize) -> bool {
-        ROWS[i].listed() && (self.raw_tweaks || ROWS[i].section != Section::Raw)
+        ROWS[i].listed()
     }
     fn overridden(&self, i: usize) -> bool {
         match ROWS[i].source {
@@ -1395,17 +1444,9 @@ impl AppState {
             return vec![];
         };
         let query = self.settings_search.trim();
-        let matches = if query.is_empty() {
-            Vec::new()
-        } else {
-            search_settings(query, self.raw_tweaks, SurfaceFilter::Launcher)
-        };
         let mut out = Vec::new();
         for section in Section::ALL {
-            if query.is_empty()
-                && section != current
-                && !(current == Section::Advanced && section == Section::Raw)
-            {
+            if query.is_empty() && section != current {
                 continue;
             }
             let matched = ROWS
@@ -1414,19 +1455,22 @@ impl AppState {
                 .filter(|(i, row)| {
                     row.section == section
                         && self.visible(*i)
-                        && (query.is_empty()
-                            || matches.iter().any(|hit| match (*hit, row.source) {
-                                (SearchHit::Setting(a), SearchHit::Setting(b)) => a.id == b.id,
-                                (SearchHit::RawBlock(a), SearchHit::RawBlock(b)) => a.key == b.key,
-                                _ => false,
-                            }))
+                        && (query.is_empty() || row.found(query))
                 })
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>();
-            if (!query.is_empty() && !matched.is_empty()) || section == Section::Raw {
+            if !query.is_empty() && !matched.is_empty() {
                 out.push(Item::Head(section));
             }
+            let mut group = "";
             for i in matched {
+                if query.is_empty() && ROWS[i].guide.group != group {
+                    group = ROWS[i].guide.group;
+                    out.push(Item::Group(group));
+                    if group == "Frame generation" {
+                        out.push(Item::Frames(!self.frames.back().is_empty()));
+                    }
+                }
                 if self.page == Page::Graphics
                     && ROWS[i].key == "fg_backend"
                     && self.mfg_controls_visible()
@@ -1598,6 +1642,9 @@ impl AppState {
         self.reset_focus();
         self.cleanup.disarm();
         self.page = page;
+        if matches!(page, Page::Home | Page::Graphics) {
+            self.frames = opti::Frames::read(&self.root);
+        }
         self.typing = None;
         self.settings_search.clear();
         self.preset_open = false;
@@ -1622,6 +1669,10 @@ impl AppState {
                         .unwrap_or_else(|| self.recommended()) as u32
             }
             Page::Graphics
+            | Page::Shadows
+            | Page::Lighting
+            | Page::World
+            | Page::Effects
             | Page::Display
             | Page::Controls
             | Page::Overlay
@@ -1883,8 +1934,9 @@ impl AppState {
                 self.update_dismissed = false;
                 self.rollback = updater::available_rollback(&self.root);
                 self.version = updater::installed_version(&self.root);
+                self.read_own_version();
                 self.update_check_state =
-                    UpdateCheckState::UpToDate(updater::format_display_version(&self.version));
+                    UpdateCheckState::UpToDate(updater::format_display_version(&self.own_version()));
                 if r.rolled_back {
                     self.reload_cfg();
                 }
@@ -2615,7 +2667,7 @@ impl AppState {
         if let Some(u) = &self.update
             && !self.update_dismissed
         {
-            let cur = updater::format_display_version(&self.version);
+            let cur = updater::format_display_version(&self.own_version());
             let preview = u.notes_preview(84);
             let text = if preview.is_empty() {
                 format!("{cur} → {} available", u.tag)
@@ -2652,7 +2704,9 @@ impl AppState {
             return Ok(Action::None);
         }
         match id {
-            NAV..=28 => self.goto(PAGES[(id - NAV) as usize]),
+            NAV..=32 => self.goto(TABS[(id - NAV) as usize].2),
+            GO_FRAMES => self.goto(Graphics),
+            OPTI_FILE => return Ok(Action::Open(root.join(opti::INI))),
             HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS => self.goto(Achievements),
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
@@ -3089,11 +3143,7 @@ impl AppState {
                     self.toast("Stopping the game…".into(), None);
                 }
             }
-            PRESET..=14 => self.preset((id - PRESET) as usize)?,
-            RAW_TOGGLE => {
-                self.raw_tweaks = !self.raw_tweaks;
-                self.focus = RAW_TOGGLE;
-            }
+            PRESET..NAV => self.preset((id - PRESET) as usize)?,
             CHOICE..TEMPLATE => {
                 let row = self.open_choice.context("Setting unavailable")?;
                 let value = self
@@ -3185,11 +3235,15 @@ impl AppState {
                 );
             }
             UPDATE_OPEN => {
-                let url = self
-                    .update
+                let page = self
+                    .home
                     .as_ref()
-                    .map(updater::ReleaseInfo::release_page_url)
-                    .unwrap_or_else(|| RELEASES.into());
+                    .map(|h| h.page.clone())
+                    .context("This copy names no place for updates")?;
+                let url = match &self.update {
+                    Some(u) => u.release_page_url(&page),
+                    None => page,
+                };
                 return Ok(Action::Draft(url));
             }
             UPDATE_APPLY => {
@@ -3656,7 +3710,6 @@ impl AppState {
             .iter()
             .filter_map(|item| match item {
                 Item::Row(i) => Some(ROW + *i as u32),
-                Item::Head(Section::Raw) => Some(RAW_TOGGLE),
                 Item::Preset(i) => Some(TEMPLATE + *i as u32),
                 Item::Choice(_, j) => Some(CHOICE + *j as u32),
                 Item::Guard(i) if self.writable() && !self.guardrails[*i].fixes.is_empty() => {
@@ -3672,7 +3725,12 @@ impl AppState {
                         MFG_DOWNLOAD
                     },
                 ),
-                Item::Guard(_) | Item::Head(_) | Item::MfgUnlocker => None,
+                Item::Frames(true) => Some(OPTI_FILE),
+                Item::Guard(_)
+                | Item::Head(_)
+                | Item::Group(_)
+                | Item::Frames(false)
+                | Item::MfgUnlocker => None,
             })
             .collect();
         let Some(at) = ids.iter().position(|id| *id == self.focus) else {
@@ -3854,7 +3912,7 @@ impl AppState {
                             self.flush()?;
                         }
                         self.goto(
-                            PAGES[(i + if b == 256 { PAGES.len() - 1 } else { 1 }) % PAGES.len()],
+                            TABS[(i + if b == 256 { TABS.len() - 1 } else { 1 }) % TABS.len()].2,
                         );
                     }
                     return Ok(Action::None);

@@ -435,7 +435,7 @@ fn frame_generation_without_an_active_upscaler_is_blocked_with_a_working_fix() {
             Upscaler::Xess,
             FgBackend::Auto,
             FgMultiplier::X2,
-            FgBackend::Xess,
+            FgBackend::Fsr,
         ),
         (
             Upscaler::Xess,
@@ -816,7 +816,7 @@ fn all_legacy_frame_gen_routes_keep_their_identity() {
             "fsr",
             "2x",
         ),
-        ("frame_generator = xess", "xess", "2x"),
+        ("frame_generator = xess", "auto", "2x"),
         (
             "frame_generator = mvfg\nframe_generation = 6x",
             "mvfg",
@@ -834,12 +834,12 @@ fn all_legacy_frame_gen_routes_keep_their_identity() {
         ),
         (
             "frame_generator = fsr\nxess_fg = 3x\nframe_generation = 2x",
-            "xess",
+            "auto",
             "3x",
         ),
         (
             "frame_generator = xess\nxess_fg = 4x\nframe_generation = off",
-            "xess",
+            "auto",
             "off",
         ),
         (
@@ -886,7 +886,7 @@ fn each_builtin_applies_detects_and_validates_on_its_target_gpu() {
         LmbDoc::parse("[display]\nmonitor = secondary\n[overrides]\nLARP_TEST = preserve\n");
     for (preset, gpu) in BUILTIN_PRESETS
         .iter()
-        .zip([gpus[1], gpus[1], gpus[2], gpus[2], gpus[0]])
+        .zip([gpus[1], gpus[1], gpus[1], gpus[2], gpus[2], gpus[0]])
     {
         // Reuse the same document to exercise clearing prior preset-owned fields.
         apply_preset(&mut doc, preset);
@@ -904,7 +904,13 @@ fn each_builtin_applies_detects_and_validates_on_its_target_gpu() {
             preset.name,
             pipeline.format_boot_receipt()
         );
-        assert_eq!(pipeline.fg_multiplier, FgMultiplier::X2);
+        // The console makes no frames; the build's own preset shows four for one.
+        let shown = match preset.name.as_str() {
+            "ps5_pro" | "ps5_pro_lite" => FgMultiplier::Off,
+            "high_end_pc" => FgMultiplier::X4,
+            _ => FgMultiplier::X2,
+        };
+        assert_eq!(pipeline.fg_multiplier, shown, "{}", preset.name);
         assert_eq!(
             doc.get("display", "monitor"),
             Some(&LmbValue::from("secondary"))
@@ -917,7 +923,7 @@ fn each_builtin_applies_detects_and_validates_on_its_target_gpu() {
         let imported = import_preset(&exported).unwrap();
         assert_eq!(imported.preset.name, preset.name);
         assert!(imported.stripped_keys.is_empty());
-        doc.set("graphics", "fg_multiplier", "4x");
+        doc.set("graphics", "fg_multiplier", "6x");
         assert_eq!(detect_active_preset(&doc, &BUILTIN_PRESETS[..]), "Custom");
     }
     let low = BUILTIN_PRESETS
@@ -1235,56 +1241,52 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
         );
     }
 
-    // 4. Switching PS5 Pro -> High End PC must NEVER downgrade any of the 11 RT/lighting keys.
-    let ps5 = BUILTIN_PRESETS
-        .iter()
-        .find(|p| p.name == "ps5_pro")
-        .unwrap();
-    let high = BUILTIN_PRESETS
-        .iter()
-        .find(|p| p.name == "high_end_pc")
-        .unwrap();
+    // 4. PS5 Pro is the console's own profile (Tex2's table), and It's Over is nowhere below it.
+    let named = |name: &str| BUILTIN_PRESETS.iter().find(|p| p.name == name).unwrap();
     let mut ps5_doc = LmbDoc::parse("[graphics]\nrr_raw = true\nrt_ultra = 'max'\n");
-    apply_preset(&mut ps5_doc, ps5);
-    for (key, value) in [
-        ("texture_streaming_quality", "high"),
-        ("texture_quality", "high"),
-        ("ped_max_texture_quality", "ultra"),
-        ("ped_prop_max_texture_quality", "ultra"),
-        ("weapon_max_texture_quality", "high"),
-        ("max_tex_upgrades_per_frame", "20"),
-        ("volumetrics_lighting_quality", "medium"),
-        ("rt_directional_shadows", "low"),
+    apply_preset(&mut ps5_doc, named("ps5_pro"));
+    for (section, key, value) in [
+        ("raw_block", "global_illumination_quality", "high"),
+        ("raw_block", "bvh_quality", "ultra"),
+        ("raw_block", "rt_directional_shadows", "high"),
+        ("raw_block", "rt_local_shadows", "high"),
+        ("raw_block", "shadow_alpha_shadow_quality", "high"),
+        ("raw_block", "shadow_grass_shadows", "medium"),
+        ("raw_block", "tree_quality", "medium"),
+        ("raw_block", "imposter_quality", "medium"),
+        ("raw_block", "texture_streaming_quality", "medium"),
+        ("raw_block", "weapon_max_texture_quality", "medium"),
+        ("raw_block", "vehicle_hd_count", "2"),
+        ("raw_block", "volumetrics_lighting_quality", "medium"),
+        ("graphics", "directional_shadow_quality", "low"),
+        ("graphics", "local_shadow_quality", "low"),
+        ("graphics", "upscaler_mode", "quality"),
+        ("graphics", "fg_multiplier", "off"),
+        ("smoove", "sun_rays", "off"),
+        ("smoove", "lamp_rays", "off"),
+        ("smoove", "tree_reach", "1"),
     ] {
-        assert_eq!(
-            ps5_doc.get("raw_block", key),
-            Some(&LmbValue::from(value)),
-            "{key}"
-        );
+        assert_eq!(ps5_doc.get(section, key), Some(&LmbValue::from(value)), "{key}");
     }
-    for (key, value) in [
-        ("upscaler_mode", "balanced"),
-        ("directional_shadow_quality", "high"),
-        ("local_shadow_quality", "medium"),
-        ("reflection_quality", "high"),
-    ] {
-        assert_eq!(
-            ps5_doc.get("graphics", key),
-            Some(&LmbValue::from(value)),
-            "{key}"
-        );
+    // The console has neither Ray Reconstruction nor raw reflections.
+    assert_eq!(ps5_doc.get("graphics", "ray_reconstruction"), Some(&LmbValue::Bool(false)));
+    assert_eq!(ps5_doc.get("graphics", "rr_raw"), None);
+    // Lite is the same but for the shadows.
+    let mut lite_doc = LmbDoc::new();
+    apply_preset(&mut lite_doc, named("ps5_pro_lite"));
+    for key in ["rt_directional_shadows", "rt_local_shadows"] {
+        assert_eq!(lite_doc.get("raw_block", key), Some(&LmbValue::from("low")), "{key}");
+    }
+    assert_eq!(lite_doc.get("smoove", "csm_res"), Some(&LmbValue::from("3072")));
+    assert_eq!(lite_doc.get("graphics", "directional_shadow_quality"), Some(&LmbValue::from("high")));
+    for key in ["global_illumination_quality", "bvh_quality", "tessellation", "tree_quality"] {
+        assert_eq!(lite_doc.get("raw_block", key), ps5_doc.get("raw_block", key), "{key}");
     }
     let mut high_doc = ps5_doc.clone();
-    high_doc.set("graphics", "rr_raw", LmbValue::Bool(true));
     high_doc.set("graphics", "rt_ultra", "max");
-    apply_preset(&mut high_doc, high);
-    for doc in [&ps5_doc, &high_doc] {
-        assert_eq!(doc.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
-        assert_eq!(
-            doc.get("graphics", "rt_ultra"),
-            Some(&LmbValue::from("crisp"))
-        );
-    }
+    apply_preset(&mut high_doc, named("high_end_pc"));
+    assert_eq!(high_doc.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
+    assert_eq!(high_doc.get("graphics", "rt_ultra"), Some(&LmbValue::from("crisp")));
 
     let rank = |section: &str, key: &str, doc: &LmbDoc| -> f64 {
         let val = doc
@@ -1319,15 +1321,16 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
     };
 
     for (section, key) in [
-        ("raw_block", "lighting_quality"),
         ("raw_block", "rt_directional_shadows"),
+        ("raw_block", "rt_local_shadows"),
         ("raw_block", "rt_lod_light_shadows"),
         ("raw_block", "rt_dynamic_shadows"),
         ("raw_block", "global_illumination_quality"),
-        ("graphics", "reflection_quality"),
-        ("raw_block", "mirror_quality"),
+        ("raw_block", "bvh_quality"),
+        ("raw_block", "tree_quality"),
+        ("raw_block", "tessellation"),
+        ("raw_block", "vehicle_hd_count"),
         ("raw_block", "shadow_alpha_tinted_shadows"),
-        ("raw_block", "map_msaa"),
         ("raw_block", "directional_screen_space_shadow_quality"),
     ] {
         let p_val = rank(section, key, &ps5_doc);
@@ -1962,14 +1965,11 @@ fn an_explicit_other_frame_generator_ignores_an_inherited_xess_fg() {
         assert_ne!(effective.fg_backend, FgBackend::Xess, "{var}={value}");
     }
     let xess = run(&[("LARP_FG_BACKEND", "xess"), ("LARP_XESS_FG", "3")]);
-    assert_eq!(
-        (xess.fg_backend, xess.fg_multiplier),
-        (FgBackend::Xess, FgMultiplier::X3)
-    );
+    assert_eq!((xess.fg_backend, xess.fg_multiplier), (FgBackend::Auto, FgMultiplier::X3));
     let auto = run(&[("LARP_FG_BACKEND", "auto"), ("LARP_XESS_FG", "3")]);
     assert_eq!(auto.fg_multiplier, FgMultiplier::X3);
     let inherited = run(&[("LARP_XESS_FG", "2")]);
-    assert_eq!(inherited.fg_backend, FgBackend::Xess);
+    assert_eq!(inherited.fg_backend, FgBackend::Auto);
 }
 
 #[test]
@@ -1998,4 +1998,46 @@ fn reflex_frame_warp_with_frame_warp_switched_off_is_plain_reflex_and_keeps_lega
     let warp = run(&[("LARP_REFLEX", "frame_warp")]);
     assert_eq!(warp.latency_mode, LatencyMode::FrameWarp);
     assert_eq!(resolve_pipeline(&warp, &ada).mfg_unlocker.effective, "off");
+}
+
+#[test]
+fn every_setting_has_one_explanation_and_the_unread_ones_say_so() {
+    use larp_settings_core::guide::{GUIDE, Page, State, of};
+    let keys: Vec<&str> = REGISTRY.iter().map(|def| def.key).chain(RAW_BLOCK_REGISTRY.iter().map(|raw| raw.key)).collect();
+    assert_eq!(keys.len(), GUIDE.len());
+    let mut seen = BTreeSet::new();
+    for guide in GUIDE {
+        assert!(seen.insert(guide.key), "{} is explained twice", guide.key);
+        assert!(keys.contains(&guide.key), "{} is no setting", guide.key);
+        assert!(!guide.short.is_empty() && !guide.about.is_empty() && !guide.group.is_empty(), "{}", guide.key);
+        assert!(guide.gpu <= 3 && guide.cpu <= 3 && guide.vram <= 3, "{}", guide.key);
+        assert_eq!(guide.note.is_empty(), guide.state == State::Works, "{}", guide.key);
+    }
+    // A group stands in one piece.
+    let mut groups = BTreeSet::new();
+    let mut last = (Page::Upscaling, "");
+    for guide in GUIDE {
+        if (guide.page, guide.group) != last {
+            assert!(groups.insert(format!("{:?} {}", guide.page, guide.group)), "{}", guide.key);
+            last = (guide.page, guide.group);
+        }
+    }
+    // Fidelity's trace of the title: fifteen fields nothing reads.
+    let unread: BTreeSet<&str> = GUIDE.iter().filter(|g| g.state == State::NoEffect).map(|g| g.key).collect();
+    assert_eq!(unread.len(), 15);
+    for key in ["grass_lod", "pom_quality", "water_quality", "volumetrics_quality", "texture_quality", "async_compute_enabled"] {
+        assert!(unread.contains(key), "{key}");
+    }
+    assert_eq!(of("deepsurface_quality").unwrap().state, State::Risky);
+}
+
+#[test]
+fn what_the_build_adds_is_a_switch_of_the_engine_each() {
+    let ours: Vec<_> = REGISTRY.iter().filter(|def| def.section == "smoove").collect();
+    assert_eq!(ours.len(), 26);
+    for def in ours {
+        assert!(matches!(def.backend, Backend::Engine(var) if var.starts_with("LARP_")), "{}", def.key);
+        assert_eq!(def.surface, Surface::LauncherOnly, "{}", def.key);
+        assert!(def.accepts(def.default), "{}", def.key);
+    }
 }

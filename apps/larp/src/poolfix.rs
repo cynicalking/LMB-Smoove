@@ -31,6 +31,8 @@ const R4_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
 const SLAB_HEADROOM_BYTES: u64 = 1024 * 1024;
 
 const RECORD48_STRIDE: u64 = 48;
+/// In the numbers R3 and R4 are laid out by: the KiB of the store of materials' constants (`material_store`).
+const STORE_KIB_OFFSET: usize = 0x1C;
 const RECORD32_STRIDE: u64 = 32;
 
 /// Stock 48-byte record pool count (20,000); we never shrink below stock.
@@ -135,7 +137,7 @@ extern "system" fn hook_gpu_slabs_init() -> u64 {
         return orig();
     }
 
-    let new_r3 = old_r3.saturating_add(R3_EXTRA_BYTES);
+    let new_r3 = old_r3.saturating_add(R3_EXTRA_BYTES).saturating_add(crate::material_store::more());
     let new_r4 = old_r4.saturating_add(R4_EXTRA_BYTES);
     unsafe {
         r3_ptr.write_unaligned(new_r3);
@@ -185,6 +187,8 @@ extern "system" fn hook_frameheap_layout_init(cfg_ptr: usize, r4_bytes: usize, p
             let extra_kib = (u64::from(new_n - old_n) * RECORD48_STRIDE) >> 10;
             tracing::info!("poolfix: 48-byte render record pool {old_n} -> {new_n} (+{extra_kib} KiB in R3)");
         }
+        // SAFETY: the same block of numbers; `+0x1C` is the KiB of the store of materials' constants, of which R3 has that much more.
+        unsafe { crate::material_store::grow((cfg_ptr + STORE_KIB_OFFSET) as *mut u32) };
     }
 
     orig(cfg_ptr, r4_bytes, param_3);

@@ -40,6 +40,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // By which the ReShade add-on (`addon/`) gets the settings (`src/panel.rs`).
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_panel");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_early`,
         // not while Windows starts the process: mods that read the host's
         // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
@@ -84,8 +86,6 @@ const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), (
 /// extension); `None` for any other name.
 fn profile(name: &str) -> Option<&'static str> {
     let (hash, stage) = name.split_once('.')?;
-    // `<hash>.<stage>.hdr`: native HDR tone mapping replacement (`larp_gpu::tonemap`).
-    let stage = stage.strip_suffix(".hdr").or_else(|| stage.strip_suffix(".vignette")).unwrap_or(stage);
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
@@ -98,14 +98,11 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// The newest include under `dir`, by modification time.
 fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
-    let in_renodx = dir.components().any(|c| c.as_os_str() == "renodx");
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
             newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h"))
-            || (in_renodx && path.extension().and_then(|e| e.to_str()) == Some("hlsl"))
-        {
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
             *newest = (*newest).max(modified(&path));
         }
     }
@@ -168,12 +165,6 @@ fn compile(
         command.arg("-Gis");
     }
     command.args(extra);
-    // RenoDX shader library (`shaders/replace/renodx/`) requires native 16-bit types.
-    if !extra.contains(&"-enable-16bit-types")
-        && std::fs::read_to_string(from).is_ok_and(|s| s.contains("#include \"renodx/"))
-    {
-        command.arg("-enable-16bit-types");
-    }
     if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_none() {
         command.arg("-DLARP_DISABLE_RT_POSITION_TELEMETRY");
     }
@@ -226,6 +217,9 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
+/// The folder in the replacements' of the lamps' shadow programs for runs with Ray Reconstruction (`LARP_RR_LAMPS`).
+const LAMP_RAYS: &str = "lamp-rays";
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -244,6 +238,11 @@ fn replacements() {
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
+    // The lamps' programs for Ray Reconstruction go to a folder of their own, which the loader reads over the first.
+    let lamp_rays = sources.join(LAMP_RAYS);
+    let mut lamps: Vec<PathBuf> = std::fs::read_dir(&lamp_rays).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    lamps.sort();
+    files.extend(lamps);
     let has_sources = files.iter().any(|path| {
         path.extension()
             .and_then(|e| e.to_str())
@@ -269,6 +268,7 @@ fn replacements() {
         if !matches!(kind, "hlsl" | "views" | "interface") {
             continue;
         }
+        let out = if path.starts_with(&lamp_rays) { out.join(LAMP_RAYS) } else { out.clone() };
         let Some(profile) = profile(name) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
@@ -285,10 +285,12 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let extra = replace_build_flags::extra_flags(&source);
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let uses_layout = source.lines().any(|line| {
+            matches!(line.trim(), "#include \"view_heap_layout.hlsli\"" | "#include \"../view_heap_layout.hlsli\"")
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let uses_6_10 = source.contains("CommittedTriangleObjectPositions");
-        let ieee_strict = !source.contains("min16") && !source.contains("#include \"renodx/");
+        let ieee_strict = !source.contains("min16");
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
         ]

@@ -91,6 +91,7 @@ pub(crate) const OWNED_SLAB_BUDGET: &str = "LARP_OWNED_SLAB_BUDGET";
 pub(crate) const BARRIERS_SORTED_RT: &str = "LARP_BARRIERS_SORTED_RT";
 pub(crate) const ASYNC_RESIDENT: &str = "LARP_ASYNC_RESIDENT";
 pub(crate) const REBAR_UPLOADED: &str = "LARP_REBAR_UPLOADED";
+pub(crate) const HAIR_TABLES: &str = "LARP_HAIR_TABLES";
 
 #[cfg(test)]
 thread_local! {
@@ -635,6 +636,7 @@ mod tests {
             (super::CARD_SUBHEAPS, super::card_subheaps),
             (super::DXCACHE_PROBE, super::dxcache_probe),
             (super::OWNED_SLAB, super::owned_slab),
+            (super::HAIR_TABLES, super::hair_tables),
         ] {
             let raw = std::env::var(var).ok();
             assert_eq!(enabled(), super::flag_on_default_on(raw.as_deref()), "{var}");
@@ -943,6 +945,168 @@ pub(crate) fn owned_slab_budget() -> bool {
     env_bool_default_off(&ON, OWNED_SLAB_BUDGET, "gate owned slab growth on the card budget")
 }
 
+/// `LARP_HAIR_TABLES=0` leaves the copies of the hair's colour tables to the submission (`crate::hairtables`).
+#[inline]
+pub(crate) fn hair_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, HAIR_TABLES, "hair colour tables read where their copy is recorded")
+}
+
+pub(crate) const RR_RAW_KEEP_FILTER: &str = "LARP_RR_RAW_KEEP_FILTER";
+pub(crate) const RR_RAW_STRAY_LIMIT: &str = "LARP_RR_RAW_STRAY_LIMIT";
+pub(crate) const RR_RAW_ROUGH_NEAR: &str = "LARP_RR_RAW_ROUGH_NEAR";
+
+/// `LARP_RR_RAW_KEEP_FILTER` (default on; `0` turns it off): the title filters its opaque reflections as it does without
+/// raw reflections, over neighbours and earlier frames, and the raw pass leaves its result where a surface is rough
+/// (`crate::rrraw::energy`). Handed over raw, asphalt and cloth mirror as sharply as a floor, and single rays that met
+/// a lamp stand as dots of light; a mirror, a puddle, glass and a polished floor keep their own rays. `from,to`: the
+/// roughness that begins at and the one it is whole at; a third word `history` keeps the earlier frames alone. Read
+/// once. (This rule and the two below are Beer 0.15.5's, GPL-3.0-or-later.)
+pub(crate) fn rr_raw_keep_filter() -> Option<KeepFilter> {
+    static ASKED: OnceLock<Option<KeepFilter>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = keep_filter_from(std::env::var(RR_RAW_KEEP_FILTER).ok().as_deref());
+        tracing::info!(?asked, "perf: rough surfaces keep the title's own filtered reflections ({RR_RAW_KEEP_FILTER}, default on)");
+        asked
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KeepFilter {
+    pub rough: [f32; 2],
+    /// Its mean over neighbours too, not only over earlier frames.
+    pub neighbours: bool,
+}
+
+pub(crate) const KEEP_FILTER: KeepFilter = KeepFilter { rough: [0.15, 0.3], neighbours: true };
+
+fn keep_filter_from(value: Option<&str>) -> Option<KeepFilter> {
+    if !flag_on_default_on(value) {
+        return None;
+    }
+    let words: Vec<&str> = value.unwrap_or_default().split(',').map(str::trim).collect();
+    let number = |at: usize| words.get(at).and_then(|word| word.parse::<f32>().ok());
+    let asked = number(0).zip(number(1)).filter(|(from, to)| *from >= 0.0 && to > from && *to <= 1.0);
+    // Also for a slip of the pen.
+    asked.map_or(Some(KEEP_FILTER), |(from, to)| Some(KeepFilter { rough: [from, to], neighbours: words.get(2) != Some(&"history") }))
+}
+
+#[cfg(test)]
+#[test]
+fn rough_surfaces_keep_the_titles_filter_unless_told_otherwise() {
+    for off in ["0", "off", "false"] {
+        assert_eq!(keep_filter_from(Some(off)), None, "{off:?}");
+    }
+    for on in [None, Some(""), Some("1"), Some("on"), Some("0.5,0.2"), Some("0.3")] {
+        assert_eq!(keep_filter_from(on), Some(KEEP_FILTER), "{on:?}");
+    }
+    assert_eq!(keep_filter_from(Some("0.2, 0.4")), Some(KeepFilter { rough: [0.2, 0.4], neighbours: true }));
+    assert_eq!(keep_filter_from(Some("0.2,0.4,history")), Some(KeepFilter { rough: [0.2, 0.4], neighbours: false }));
+}
+
+/// `LARP_RR_RAW_STRAY_LIMIT` (default on; `0` turns it off): on a grainy or a slightly rough surface a raw opaque
+/// reflection sample that stands far above the samples around it is drawn down to them, whichever way those face
+/// (`crate::rrraw::energy`, `stray_limit`). On wet asphalt every pixel faces another way; now and then one pixel's ray
+/// meets a lamp, in the next frame another's, and the denoiser keeps each as a point of light that jumps. A flat mirror
+/// is left alone: puddles, glass, a polished floor. Unset, `1` or `on`: [`STRAY_LIMIT`]; otherwise
+/// `times,floor,grain,rough` of [`StrayLimit`]. Read once.
+pub(crate) fn rr_raw_stray_limit() -> Option<StrayLimit> {
+    static ASKED: OnceLock<Option<StrayLimit>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = stray_limit_from(std::env::var(RR_RAW_STRAY_LIMIT).ok().as_deref());
+        tracing::info!(?asked, "perf: a stray bright raw reflection sample is drawn down to those around it ({RR_RAW_STRAY_LIMIT}, default on)");
+        asked
+    })
+}
+
+/// When a raw reflection sample is a stray one, and on which surfaces that is asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StrayLimit {
+    /// How many times the mean of the samples around it, without the brightest, a sample may be.
+    pub times: f32,
+    /// The share of the most the title's own weighing lets any sample be that every sample may keep.
+    pub floor: f32,
+    /// How far the surface turns from pixel to pixel (1 less the cosine, on average) where it begins to count as
+    /// grainy; whole at three times that.
+    pub grain: f32,
+    /// The roughness a flat surface begins to be asked at; whole at two and a half times that.
+    pub rough: f32,
+}
+
+pub(crate) const STRAY_LIMIT: StrayLimit = StrayLimit { times: 6.0, floor: 0.02, grain: 0.004, rough: 0.08 };
+
+fn stray_limit_from(value: Option<&str>) -> Option<StrayLimit> {
+    if !flag_on_default_on(value) {
+        return None;
+    }
+    let numbers: Vec<f32> =
+        value.unwrap_or("").split(',').filter_map(|v| v.trim().parse().ok()).filter(|v: &f32| v.is_finite()).collect();
+    let [times, floor, grain, rough] = numbers[..] else {
+        return Some(STRAY_LIMIT); // also for a slip of the pen
+    };
+    Some(StrayLimit { times: times.max(1.0), floor: floor.max(0.0), grain: grain.max(0.001), rough: rough.max(0.01) })
+}
+
+#[cfg(test)]
+#[test]
+fn stray_samples_are_drawn_down_unless_told_otherwise() {
+    assert_eq!(stray_limit_from(Some(" Off ")), None);
+    for on in [None, Some(""), Some("1"), Some("6"), Some("a,b,c,d")] {
+        assert_eq!(stray_limit_from(on), Some(STRAY_LIMIT), "{on:?}");
+    }
+    assert_eq!(stray_limit_from(Some("0,-1,0,0")), Some(StrayLimit { times: 1.0, floor: 0.0, grain: 0.001, rough: 0.01 }));
+}
+
+/// `LARP_RR_RAW_ROUGH_NEAR` (default on; `0` turns it off): Ray Reconstruction is told that the reflection on a rough
+/// surface lies on the surface itself (`crate::rrraw::distance`). It looks for a pixel's past where the reflected thing
+/// was; on cloth every ray has another length, so it looked elsewhere in each frame. Read once.
+#[inline]
+pub(crate) fn rr_raw_rough_near() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, RR_RAW_ROUGH_NEAR, "reflections on rough surfaces are told to lie on the surface")
+}
+
+/// `LARP_SPLIT_MORE` (default on; `0` turns it off): the 24 programs of the ray traced light and of the lamps' shadows
+/// that can ask for more than the 65,535 groups Direct3D runs in one dispatch run in parts too (`crate::indirect`).
+/// What was past the limit did not run dependably, and what it should have written stayed as it was. Read once.
+#[inline]
+pub(crate) fn split_more() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, SPLIT_MORE, "long lists of ray traced light and lamp shadows run in parts")
+}
+pub(crate) const SPLIT_MORE: &str = "LARP_SPLIT_MORE";
+
+/// `LARP_SHORT_VIEW_END` (default on; `0` turns it off): a table of a single row in the title's graphics heap is
+/// shown to the card as a view with its end, so that a read past it gives zeros as on the console, and not what lies
+/// behind it in memory (`crate::descriptor::stage`, `ONE_ROW`). Read once.
+#[inline]
+pub(crate) fn short_view_end() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, SHORT_VIEW_END, "tables of a single row are shown to the card with their end")
+}
+pub(crate) const SHORT_VIEW_END: &str = "LARP_SHORT_VIEW_END";
+
+/// Frames a G-buffer may be old and still guide Ray Reconstruction (`LARP_RR_FRESH_FRAMES`, default 2, `1`: only the
+/// last frame's): a frame whose own pass is counted earlier goes on with it instead of making a second upscaler.
+/// Never on a camera cut (`crate::gbuffer::window`).
+pub(crate) fn rr_fresh_frames() -> u64 {
+    static VALUE: OnceLock<u64> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let frames = crate::gbuffer::fresh_frames_from(std::env::var("LARP_RR_FRESH_FRAMES").ok().as_deref());
+        tracing::info!(frames, "DLSS Ray Reconstruction: frames old a pass may be that guides it (LARP_RR_FRESH_FRAMES)");
+        frames
+    })
+}
+
+/// A volume texture streamed from a level past the first keeps the depth of that level, as it keeps the width and
+/// height, where it kept the whole depth (`crate::resource::placed_desc_from`, `LARP_VOLUME_DEPTH_REBASE`, default on).
+#[inline]
+pub(crate) fn volume_depth_rebase() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, VOLUME_DEPTH_REBASE, "volume depth rebased with its first level")
+}
+pub(crate) const VOLUME_DEPTH_REBASE: &str = "LARP_VOLUME_DEPTH_REBASE";
+
 /// Snapshot entry for `state/runtime_truth.json` describing every `perf_flags` toggle.
 #[derive(Clone, Debug)]
 pub(crate) struct PerfFlagEntry {
@@ -1008,6 +1172,13 @@ pub(crate) fn snapshot() -> Vec<PerfFlagEntry> {
         PerfFlagEntry { name: OWNED_SLAB, label: "place small host copies in reusable heaps", default_on: true, value: owned_slab() },
         PerfFlagEntry { name: OWNED_SLAB_BUDGET, label: "gate owned slab growth on the card budget", default_on: false, value: owned_slab_budget() },
         PerfFlagEntry { name: REBAR_UPLOADED, label: "direct GPU_UPLOAD first fills of small uploaded buffer objects", default_on: false, value: rebar_uploaded() },
+        PerfFlagEntry { name: HAIR_TABLES, label: "hair colour tables read where their copy is recorded", default_on: true, value: hair_tables() },
+        PerfFlagEntry { name: VOLUME_DEPTH_REBASE, label: "volume depth rebased with its first level", default_on: true, value: volume_depth_rebase() },
+        PerfFlagEntry { name: SHORT_VIEW_END, label: "tables of a single row are shown to the card with their end", default_on: true, value: short_view_end() },
+        PerfFlagEntry { name: SPLIT_MORE, label: "long lists of ray traced light and lamp shadows run in parts", default_on: true, value: split_more() },
+        PerfFlagEntry { name: RR_RAW_KEEP_FILTER, label: "rough surfaces keep the title's own filtered reflections", default_on: true, value: rr_raw_keep_filter().is_some() },
+        PerfFlagEntry { name: RR_RAW_STRAY_LIMIT, label: "a stray bright raw reflection sample is drawn down to those around it", default_on: true, value: rr_raw_stray_limit().is_some() },
+        PerfFlagEntry { name: RR_RAW_ROUGH_NEAR, label: "reflections on rough surfaces are told to lie on the surface", default_on: true, value: rr_raw_rough_near() },
     ]
 }
 

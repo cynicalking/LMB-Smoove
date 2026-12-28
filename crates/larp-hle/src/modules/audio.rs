@@ -2088,6 +2088,11 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
 #[cfg(windows)]
 #[path = "audio/device.rs"]
 mod device;
+/// How many moving sound objects the title's device offers: above 0 only while a spatial format is on for it.
+#[cfg(windows)]
+pub fn spatial_objects_offered() -> u32 {
+    device::spatial_objects_offered()
+}
 #[cfg(windows)]
 #[path = "audio/scheduling.rs"]
 pub(super) mod scheduling;

@@ -13,15 +13,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
-/// Primary GitHub Releases API endpoint (all releases; drafts ignored).
-pub const DEFAULT_RELEASE_API: &str =
-    "https://api.github.com/repos/larp-more-better/larp-more-better/releases";
-/// Automatic fallback GTA HUB Gitea Releases API endpoint.
-pub const DEFAULT_FALLBACK_RELEASE_API: &str =
-    "https://git.gtahub.st/api/v1/repos/larp-more-better/larp-more-better/releases";
-/// Default web releases page used for Release Notes fallback.
-pub const DEFAULT_RELEASES_PAGE: &str =
-    "https://github.com/larp-more-better/larp-more-better/releases";
+/// Where this copy looks for newer versions of itself: the GitHub repository named by `release_api` in
+/// `bin/version.json`. Without one it looks nowhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home {
+    /// The releases for the launcher to read (all of them; drafts ignored).
+    pub api: String,
+    /// The releases for people.
+    pub page: String,
+}
+
+impl Home {
+    pub fn of(api: &str) -> Option<Self> {
+        let mut parts = api
+            .trim()
+            .strip_prefix("https://api.github.com/repos/")?
+            .split('/');
+        let (owner, repo) = (parts.next()?, parts.next()?);
+        let named = |s: &str| {
+            s.len() <= 100
+                && s.bytes().any(|b| b.is_ascii_alphanumeric())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        // LMB's own releases would take this build away.
+        let original = owner.eq_ignore_ascii_case("larp-more-better");
+        (named(owner) && named(repo) && parts.next() == Some("releases") && !original).then(|| {
+            Self {
+                api: format!("https://api.github.com/repos/{owner}/{repo}/releases"),
+                page: format!("https://github.com/{owner}/{repo}/releases"),
+            }
+        })
+    }
+}
+
+pub fn home(root: &Path) -> Option<Home> {
+    Home::of(&crate::discover::read_version_manifest(root).ok()?.release_api?)
+}
 
 pub const EXTERNAL_UPDATER_VAR: &str = "RECOMPLAUNCHER";
 const MAX_API_BYTES: usize = 4 << 20;
@@ -112,7 +140,8 @@ impl ReleaseInfo {
         self.asset_url.is_some() || !self.asset_parts.is_empty()
     }
 
-    pub fn release_page_url(&self) -> String {
+    /// `page` is the repository's releases, for one that names no page of its own.
+    pub fn release_page_url(&self, page: &str) -> String {
         if let Some(url) = self
             .html_url
             .as_deref()
@@ -122,9 +151,9 @@ impl ReleaseInfo {
             return url.to_string();
         }
         if self.tag.trim().is_empty() {
-            DEFAULT_RELEASES_PAGE.into()
+            page.into()
         } else {
-            format!("{DEFAULT_RELEASES_PAGE}/tag/{}", self.tag.trim())
+            format!("{page}/tag/{}", self.tag.trim())
         }
     }
 
@@ -329,6 +358,16 @@ pub fn installed_version(root: &Path) -> String {
         }
     }
     format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// This build's own version (`build` in `bin/version.json`), which its releases are compared with; a copy without one
+/// goes by [`installed_version`].
+pub fn installed_build(root: &Path) -> String {
+    crate::discover::read_version_manifest(root)
+        .ok()
+        .and_then(|m| m.build)
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or_else(|| installed_version(root))
 }
 
 pub fn format_display_version(raw: &str) -> String {
@@ -1160,7 +1199,7 @@ pub fn run_cli_check(
     channel_override: Option<&str>,
     client: &dyn HttpClient,
 ) -> Result<CliUpdateCheckOutput> {
-    let installed = installed_version(root);
+    let installed = installed_build(root);
     let cfg = crate::store::load_lmb(root).unwrap_or_default();
     let channel = UpdateChannel::parse(channel_override.unwrap_or(&cfg.updates.channel));
     let opts = UpdateCheckOptions {
@@ -1168,13 +1207,12 @@ pub fn run_cli_check(
         skipped_version: None,
         ignore_skipped: true,
     };
-    let status = check_for_updates_with_options(
-        &installed,
-        DEFAULT_RELEASE_API,
-        Some(DEFAULT_FALLBACK_RELEASE_API),
-        &opts,
-        client,
-    )?;
+    let home = home(root);
+    let status = match &home {
+        Some(home) => check_for_updates_with_options(&installed, &home.api, None, &opts, client)?,
+        None => UpdateStatus::Skipped("This copy names no place for updates".into()),
+    };
+    let page = home.map(|h| h.page).unwrap_or_default();
     Ok(match status {
         UpdateStatus::UpToDate(ver) => CliUpdateCheckOutput {
             status: "up_to_date".into(),
@@ -1196,7 +1234,7 @@ pub fn run_cli_check(
             latest_tag: Some(info.tag.clone()),
             latest_version: Some(info.version.clone()),
             source: info.source.clone(),
-            release_url: Some(info.release_page_url()),
+            release_url: Some(info.release_page_url(&page)),
             asset_name: info.asset_name.clone(),
             split_parts: info.asset_parts.len(),
             has_checksums: info.checksums_url.is_some() || info.asset_sha256.is_some(),
@@ -1802,7 +1840,7 @@ where
     }
 
     // Capture pre-update version metadata and snapshot `lmb.toml` before applying.
-    let from_version = installed_version(root);
+    let from_version = installed_build(root);
     let to_version = read_version_from_json(&files.join("bin/version.json")).unwrap_or_default();
     let mut has_lmb_backup = false;
     let lmb_src = root.join("lmb.toml");
@@ -2004,11 +2042,13 @@ fn unix_epoch_now() -> i64 {
 fn read_version_from_json(path: &Path) -> Option<String> {
     let bytes = read(path, 64 * 1024).ok()?;
     let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    val.get("version")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    ["build", "version"].into_iter().find_map(|key| {
+        val.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    })
 }
 
 fn backup_lmb_snapshot(root: &Path, lmb_src: &Path, tag: &str) -> Result<PathBuf> {
@@ -2425,16 +2465,59 @@ mod tests {
         Ok(zip.finish()?.into_inner())
     }
 
+    const DEFAULT_RELEASE_API: &str = "https://api.github.com/repos/someone/lmb-smoove/releases";
+    const DEFAULT_FALLBACK_RELEASE_API: &str =
+        "https://git.gtahub.st/api/v1/repos/someone/lmb-smoove/releases";
+
     #[test]
-    fn default_endpoints_target_github_primary_and_gtahub_fallback() {
-        assert_eq!(
-            DEFAULT_RELEASE_API,
-            "https://api.github.com/repos/larp-more-better/larp-more-better/releases"
-        );
-        assert_eq!(
-            DEFAULT_FALLBACK_RELEASE_API,
-            "https://git.gtahub.st/api/v1/repos/larp-more-better/larp-more-better/releases"
-        );
+    fn updates_come_from_the_repository_the_copy_names_and_never_from_the_original() -> Result<()> {
+        let of = |api: &str| Home::of(api).map(|h| (h.api, h.page));
+        let ours = Some((
+            DEFAULT_RELEASE_API.to_owned(),
+            "https://github.com/someone/lmb-smoove/releases".to_owned(),
+        ));
+        assert_eq!(of(DEFAULT_RELEASE_API), ours);
+        assert_eq!(of(&format!("{DEFAULT_RELEASE_API}/latest")), ours);
+        for other in [
+            "",
+            "https://api.github.com/repos/larp-more-better/larp-more-better/releases/latest",
+            "https://api.github.com/repos/Larp-More-Better/x/releases",
+            "https://git.gtahub.st/api/v1/repos/someone/lmb-smoove/releases",
+            "http://api.github.com/repos/someone/lmb-smoove/releases",
+            "https://api.github.com/repos/someone/releases",
+            "https://api.github.com/repos/../lmb-smoove/releases",
+            "https://api.github.com/repos/some one/lmb-smoove/releases",
+        ] {
+            assert_eq!(of(other), None, "{other}");
+        }
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        assert_eq!(home(root), None);
+        fs::create_dir_all(root.join("bin"))?;
+        fs::write(
+            root.join("bin/version.json"),
+            format!(r#"{{"version":"0.8.1","build":"1.2.0","release_api":"{DEFAULT_RELEASE_API}"}}"#),
+        )?;
+        assert_eq!(home(root), Home::of(DEFAULT_RELEASE_API));
+        assert_eq!((installed_build(root), installed_version(root)), ("1.2.0".into(), "0.8.1".into()));
+        assert_eq!(read_version_from_json(&root.join("bin/version.json")).as_deref(), Some("1.2.0"));
+        // 1.2.0 is not older than LMB's 0.8.1, and 1.3.0 is newer than it.
+        let client = MockHttp {
+            responses: Map::from([(
+                DEFAULT_RELEASE_API.into(),
+                Ok(br#"[{"tag_name":"v1.3.0","assets":[{"name":"LMB-Smoove-1.3.0.zip","browser_download_url":"https://example.test/a.zip"},{"name":"XeFG-for-LMB-Smoove-1.3.0.zip","browser_download_url":"https://example.test/x.zip"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.test/s.txt"}]}]"#.to_vec()),
+            )]),
+        };
+        let out = run_cli_check(root, None, &client)?;
+        assert_eq!((out.status.as_str(), out.latest_tag.as_deref()), ("update_available", Some("v1.3.0")));
+        assert_eq!(out.release_url.as_deref(), Some("https://github.com/someone/lmb-smoove/releases/tag/v1.3.0"));
+        // The build itself, not the XeFG download beside it.
+        assert_eq!(out.asset_name.as_deref(), Some("LMB-Smoove-1.3.0.zip"));
+        // A copy that names no place asks nobody.
+        fs::write(root.join("bin/version.json"), br#"{"version":"0.8.1"}"#)?;
+        let nobody = MockHttp { responses: Map::new() };
+        assert_eq!(run_cli_check(root, None, &nobody)?.status, "skipped");
+        Ok(())
     }
 
     #[test]
@@ -3197,7 +3280,7 @@ mod tests {
         fs::create_dir_all(root.join("bin"))?;
         fs::write(
             root.join("bin/version.json"),
-            br#"{"version":"v0.7.0-experimental"}"#,
+            format!(r#"{{"version":"v0.7.0-experimental","release_api":"{DEFAULT_RELEASE_API}"}}"#),
         )?;
 
         let payload = br#"[{

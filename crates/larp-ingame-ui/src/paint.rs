@@ -349,6 +349,7 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
                 p,
                 &v.settings,
                 id,
+                v.effective[id.index()],
                 Rect::new(x - 12.0, blurb_y, right - x + 24.0, blurb_h),
             );
         }
@@ -422,7 +423,7 @@ pub fn row_scroll(focus_y: f32, rows: usize, view_h: f32) -> f32 {
 
 fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
     p.text(
-        "LMB SETTINGS",
+        "LMB SMOOVE",
         x,
         54.0,
         ty::OVERLINE,
@@ -527,7 +528,11 @@ fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
     )
 }
 
-fn blurb_card(p: &mut Painter, settings: &Settings, id: SettingId, r: Rect) {
+/// The second line of a raw engine row's text, and what stands there for one the host changes in play.
+const NEXT_START: &str = "Takes effect the next time the game starts.";
+const IN_PLAY: &str = "Changes in play, with a short frame reset.";
+
+fn blurb_card(p: &mut Painter, settings: &Settings, id: SettingId, when: When, r: Rect) {
     p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
     p.border(r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
     p.push_clip(r);
@@ -535,6 +540,7 @@ fn blurb_card(p: &mut Painter, settings: &Settings, id: SettingId, r: Rect) {
     let x = r.x + 16.0;
     p.text(spec.label, x, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
     for (line, text) in settings.blurb(id).iter().enumerate() {
+        let text = if id.is_raw() && when != When::Start && *text == NEXT_START { IN_PLAY } else { text };
         p.text(text, x, r.y + 52.0 + 22.0 * line as f32, ty::CAPTION, vd::TEXT_SECONDARY, false);
     }
     p.pop_clip();
@@ -544,13 +550,12 @@ fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
     let y = 132.0;
     let h = 42.0;
     let inner = right - x;
-    let first_tab = usize::from(v.native_pause);
     let end_tab = if v.achievements_enabled {
         Tab::ALL.len()
     } else {
         Tab::ALL.len() - 1
     };
-    let tabs = &Tab::ALL[first_tab..end_tab];
+    let tabs = &Tab::ALL[..end_tab];
     let count = tabs.len();
     let mut widths = [0.0f32; Tab::ALL.len()];
     for (i, tab) in tabs.iter().enumerate() {
@@ -568,7 +573,7 @@ fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
     let bar = Rect::new(x, y, inner, h);
     p.rect(bar, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
     let last = count - 1;
-    let pos = (v.tab_pos - first_tab as f32).clamp(0.0, last as f32);
+    let pos = v.tab_pos.clamp(0.0, last as f32);
     let (i0, frac) = (pos.floor() as usize, pos.fract());
     let i1 = (i0 + 1).min(last);
     let ix = lerp(xs[i0], xs[i1], frac);
@@ -2948,6 +2953,15 @@ mod tests {
             notice_message(ToastKind::BeerRrEnabled, None, 0, &max).as_str(),
             "Beer RR on: DLSS + Ray Reconstruction + RT Max (restart to apply)"
         );
+    }
+
+    #[test]
+    fn every_raw_row_s_text_says_when_it_takes_effect_in_the_line_a_live_one_replaces() {
+        use crate::settings::SettingId;
+        assert!(super::IN_PLAY.len() <= super::NEXT_START.len(), "it fits where the other does");
+        for id in SettingId::ALL.into_iter().filter(|id| id.is_raw()) {
+            assert_eq!(id.spec().blurb.iter().filter(|line| **line == super::NEXT_START).count(), 1, "{id:?}");
+        }
     }
 
     #[test]

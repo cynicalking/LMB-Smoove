@@ -7,6 +7,7 @@ use super::energy::{GUIDES_READ, ReadView, WriteView, check_extent, check_textur
 use super::hit::Camera;
 
 pub(crate) mod glass;
+pub(crate) mod kept_finish;
 pub(crate) mod specular_motion;
 pub(crate) mod surfaces;
 pub(crate) mod water;
@@ -145,6 +146,7 @@ fn record_layers(
 
 pub(crate) fn clear() {
     glass::clear();
+    kept_finish::clear();
     specular_motion::clear();
 }
 
@@ -209,48 +211,54 @@ impl Target {
         {
             return Ok(resource.clone());
         }
-        let host = crate::host::host().ok_or("raw reflection guide target has no device")?;
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(render[0]),
-            Height: render[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let mut resource = None;
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                GUIDES_READ,
-                None,
-                &mut resource,
-            )
-        }
-        .map_err(|_| "raw reflection guide target creation failed")?;
-        let resource =
-            resource.ok_or("raw reflection guide target creation returned no resource")?;
-        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &resource);
-        crate::residency::set_resource(
-            &host.device,
-            &resource,
-            crate::residency::Priority::Critical,
-        );
+        let resource = texture(render, format)?;
         *target = Some((render, resource.clone()));
         Ok(resource)
     }
+}
+
+/// A texture of ours that shaders write, at rest in [`GUIDES_READ`].
+fn texture(render: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resource, &'static str> {
+    let host = crate::host::host().ok_or("raw reflection guide target has no device")?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(render[0]),
+        Height: render[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource = None;
+    unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            GUIDES_READ,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(|_| "raw reflection guide target creation failed")?;
+    let resource =
+        resource.ok_or("raw reflection guide target creation returned no resource")?;
+    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &resource);
+    crate::residency::set_resource(
+        &host.device,
+        &resource,
+        crate::residency::Priority::Critical,
+    );
+    Ok(resource)
 }
 
 const SURFACE: &str = r#"

@@ -151,20 +151,22 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
         assert_eq!(row.location(), (def.section, def.key));
         assert_eq!(row.value(&default), def.default);
         assert_eq!(row.title, def.label);
+        assert_eq!(row.about, row.guide.about);
         let help = match def.when {
             registry::When::Live => "Can be changed in F10 during play.",
             registry::When::FrameReset => "Takes effect when the game resets the renderer.",
             registry::When::Restart => "Takes effect on game restart.",
         };
         assert_eq!(row.help, help, "{}", def.key);
-        let page = PAGES
-            .into_iter()
+        let page = TABS
+            .iter()
+            .map(|(_, _, page)| *page)
             .find(|p| p.section() == Some(row.section))
             .unwrap();
         a.goto(page);
         assert_eq!(
             a.items().contains(&Item::Row(i)),
-            def.id != SettingId::RrRtBlend,
+            def.id != SettingId::RrRtBlend && row.guide.state != State::NoEffect,
             "{} on {page:?}",
             def.key
         );
@@ -205,16 +207,17 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
             assert_eq!(row.value(&doc), value, "{}", def.key);
         }
     }
-    a.goto(Page::Experimental);
-    assert!(
-        !a.items()
-            .iter()
-            .any(|item| matches!(item, Item::Row(i) if ROWS[*i].section == Section::Raw))
-    );
-    a.activate(RAW_TOGGLE, 1, None)?;
+    // The engine's own fields: each on its page, without a switch to show them; the unread ones nowhere.
     for raw in RAW_BLOCK_REGISTRY {
         let i = key(raw.key);
-        assert!(a.items().contains(&Item::Row(i)), "{}", raw.key);
+        let page = TABS
+            .iter()
+            .map(|(_, _, page)| *page)
+            .find(|p| p.section() == Some(ROWS[i].section))
+            .unwrap();
+        a.goto(page);
+        let read = ROWS[i].guide.state != State::NoEffect;
+        assert_eq!(a.items().contains(&Item::Row(i)), read, "{}", raw.key);
         assert_eq!(ROWS[i].help, "Takes effect on game restart.", "{}", raw.key);
         a.set_row(i, raw.choices[0].text)?;
         assert!(a.settings.get("raw_block", raw.key).is_some());
@@ -689,18 +692,19 @@ fn dirty_config_preset_switch_wipes_quality_and_raw_keys_and_preserves_personal_
     );
     assert!(doc.get("graphics", "lod_scale").is_none());
     assert!(doc.get("graphics", "view_distance").is_none());
+    // The console has neither Ray Reconstruction nor what goes with it.
     assert_eq!(
         doc.get("graphics", "rt_ultra"),
-        Some(&LmbValue::from("crisp"))
+        Some(&LmbValue::from("off"))
     );
-    assert_eq!(doc.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
+    assert!(doc.get("graphics", "rr_raw").is_none());
     assert!(doc.get("raw_block", "grass_lod").is_none());
     assert_eq!(reloaded.display.frame_rate, 120);
     assert_eq!(reloaded.display.hdr_paper_white, 250);
     assert_eq!(reloaded.graphics.card_budget, 6144);
 
-    // PS5 Pro -> High End PC parity: all 11 RT/lighting keys remain at >= PS5 Pro quality.
-    a.preset(4)?;
+    // PS5 Pro -> It's Over: the build's own settings, all of them.
+    a.preset(5)?;
     assert_eq!(a.active_preset(), "high_end_pc");
     let reloaded = store::load_lmb(root)?;
     let doc = reloaded.document();
@@ -712,24 +716,29 @@ fn dirty_config_preset_switch_wipes_quality_and_raw_keys_and_preserves_personal_
     assert_eq!(reloaded.display.hdr_paper_white, 250);
     assert_eq!(reloaded.graphics.card_budget, 6144);
     for (section, key, expected) in [
-        ("raw_block", "lighting_quality", "ultra"),
-        ("raw_block", "rt_directional_shadows", "low"),
+        ("raw_block", "rt_directional_shadows", "high"),
+        ("raw_block", "rt_local_shadows", "high"),
         ("raw_block", "rt_lod_light_shadows", "true"),
         ("raw_block", "rt_dynamic_shadows", "true"),
         ("raw_block", "global_illumination_quality", "high"),
-        ("graphics", "reflection_quality", "ultra"),
+        ("raw_block", "bvh_quality", "ultra+"),
+        ("raw_block", "tree_quality", "ultra"),
+        ("raw_block", "tex_lod_scale_global", "4"),
         ("raw_block", "mirror_quality", "ultra"),
-        ("raw_block", "shadow_alpha_tinted_shadows", "true"),
-        ("raw_block", "map_msaa", "true"),
-        ("raw_block", "directional_screen_space_shadow_quality", "3"),
-        ("raw_block", "decoration_resolution_shift", "0"),
+        ("graphics", "rt_ultra", "crisp"),
+        ("graphics", "fg_multiplier", "4x"),
+        ("graphics", "stream_budget", "16384"),
+        ("smoove", "tree_reach", "2.5"),
+        ("smoove", "light_shadows_reach", "2.5"),
+        ("smoove", "gi_history", "0.98"),
+        ("smoove", "reflex_wait", "false"),
     ] {
         assert_eq!(
             doc.get(section, key)
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
             Some(expected),
-            "High-End PC parity mismatch on [{section}] {key}"
+            "It's Over: [{section}] {key}"
         );
     }
     Ok(())
@@ -814,15 +823,16 @@ fn beer_rr_sits_beside_ray_reconstruction_on_the_graphics_page_and_is_searchable
     let dir = tempfile::tempdir()?;
     let mut a = app(dir.path())?;
     let idx = key("rr_raw");
-    assert_eq!(idx, key("ray_reconstruction") + 1);
+    assert_eq!(ROWS[idx].guide.group, ROWS[key("ray_reconstruction")].guide.group);
     assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len());
 
     a.goto(Page::Graphics);
     let shown = a.items();
     let at = |name: &str| shown.iter().position(|item| *item == Item::Row(key(name)));
+    // Under one heading with it, its size between them.
     assert_eq!(
         at("rr_raw"),
-        at("ray_reconstruction").map(|i| i + 1),
+        at("ray_reconstruction").map(|i| i + 2),
         "{shown:?}"
     );
     assert!(at("rr_raw") < at("rt_ultra"));
@@ -844,7 +854,7 @@ fn beer_rr_sits_beside_ray_reconstruction_on_the_graphics_page_and_is_searchable
     assert!(
         ROWS[idx]
             .about
-            .contains("DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections")
+            .contains("Turns on DLSS, Ray Reconstruction and Crisp with it")
     );
     Ok(())
 }
@@ -1013,9 +1023,8 @@ fn retired_rr_blend_is_off_the_settings_pages_and_search_but_still_loads_as_off(
     let mut a = app(root)?;
     rtx(&mut a);
     let blend = Item::Row(key("rr_rt_blend"));
-    for raw_tweaks in [false, true] {
-        a.raw_tweaks = raw_tweaks;
-        for page in PAGES {
+    {
+        for (_, _, page) in TABS {
             a.goto(page);
             assert!(!a.items().contains(&blend), "{page:?}");
             for query in [
@@ -1063,13 +1072,13 @@ fn fg_camera_sits_beside_frame_generation_with_named_choices_and_saves() -> Resu
     let root = dir.path();
     let mut a = app(root)?;
     let camera = key("fg_camera");
-    assert_eq!(camera, key("fg_multiplier") + 1);
-    assert_eq!(key("fg_multiplier"), key("fg_backend") + 1);
+    assert_eq!(camera, key("fg_backend") + 1);
+    assert_eq!(key("fg_backend"), key("fg_multiplier") + 1);
     assert_eq!(ROWS[camera].section, Section::Core);
     assert_eq!(ROWS[camera].title, "FG camera mode");
     assert_eq!(
         ROWS[camera].about,
-        "Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera."
+        "Projection avoids ghosts while the camera turns. Synced reduces wobble around people. Real is LMB's old way."
     );
     assert_eq!(
         a.choices(camera),
@@ -1086,7 +1095,7 @@ fn fg_camera_sits_beside_frame_generation_with_named_choices_and_saves() -> Resu
     assert!(at("fg_multiplier").is_some());
     assert_eq!(
         at("fg_camera"),
-        at("fg_multiplier").map(|i| i + 1),
+        at("fg_backend").map(|i| i + 1),
         "{shown:?}"
     );
     assert_eq!(a.value_label(camera), "Projection (Default)");
@@ -1135,7 +1144,7 @@ fn dualsense_ps5_feel_is_a_controls_choice_that_defaults_to_auto_and_saves() -> 
     assert_eq!(ROWS[feel].title, "DualSense PS5 feel");
     assert_eq!(
         ROWS[feel].about,
-        "Uses PS5 engine and shake tuning on PlayStation DualSense controllers only. Auto leaves Xbox controllers on stock Xbox rumble."
+        "For PlayStation controllers only. Auto leaves Xbox controllers alone."
     );
     assert_eq!(ROWS[feel].help, "Takes effect on game restart.");
     assert_eq!(
@@ -1215,7 +1224,11 @@ fn v07_env_forces_the_rr_blend_off_under_beer_rr_unless_overrides_pin_it() -> Re
 #[test]
 fn ps5_pro_and_high_end_presets_run_beer_rr_only_where_dlss_ray_reconstruction_resolves()
 -> Result<()> {
-    for preset in ["ps5-pro", "high-end"] {
+    // (The PS5 Pro's preset has none, as the console.)
+    let mut console = LmbConfig::default();
+    console.apply_profile("ps5-pro")?;
+    assert!(!frontier::beer_rr_requested(&console.document()));
+    for preset in ["high-end"] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let mut cfg = LmbConfig::default();
@@ -1535,7 +1548,6 @@ fn fg_backend_dropdown_uses_the_shared_labels_and_offers_mvfg() -> Result<()> {
             ("dlss_streamline", "Streamline (Skodar)"),
             ("dlss_ngx", "DLSS NGX"),
             ("fsr", "FSR"),
-            ("xess", "XeSS"),
             ("mvfg", "MVFG"),
         ]
     );
@@ -1641,6 +1653,8 @@ fn mfg_buttons_follow_supported_hardware_and_live_install_state() -> Result<()> 
             graphics,
             "{gpu} Graphics"
         );
+        a.focus = MFG_INSTALL;
+        a.reveal = true;
         frame(&mut a)?;
         if graphics {
             assert_eq!(click(&mut a, MFG_INSTALL)?, Action::PickMfgUnlocker);
@@ -1653,6 +1667,8 @@ fn mfg_buttons_follow_supported_hardware_and_live_install_state() -> Result<()> 
     a.install_mfg_unlocker_file(picked)?;
     a.goto(Page::Graphics);
     assert!(a.items().contains(&Item::MfgUnlocker));
+    a.focus = MFG_REMOVE;
+    a.reveal = true;
     frame(&mut a)?;
     assert!(!parts(&a, MFG_REMOVE).is_empty());
     assert!(parts(&a, MFG_DOWNLOAD).is_empty());

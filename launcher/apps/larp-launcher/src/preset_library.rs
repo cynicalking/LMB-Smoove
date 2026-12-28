@@ -14,11 +14,25 @@ use std::{
 pub fn display_name(name: &str) -> &str {
     match name {
         "ps5_pro" => "PS5 Pro",
+        "ps5_pro_lite" => "PS5 Pro Lite (No RT Shadows)",
         "series_x" => "Series X",
         "series_s" => "Series S",
         "low_spec_8gb" => "Low-Spec 8GB",
-        "high_end_pc" => "High-End PC",
+        "high_end_pc" => "It's Over (High End PC)",
         name => name,
+    }
+}
+
+/// Name and one line for a ready preset's card.
+pub fn card(name: &str) -> (&str, &'static str) {
+    match name {
+        "high_end_pc" => ("It's Over", "High End PC · everything on"),
+        "ps5_pro" => ("PS5 Pro", "Console settings, RT shadows"),
+        "ps5_pro_lite" => ("PS5 Pro Lite", "No RT shadows, sharp maps"),
+        "series_x" => ("Series X", "Console settings, 12 GB"),
+        "series_s" => ("Series S", "Lighter world, 8 to 10 GB"),
+        "low_spec_8gb" => ("Low-Spec 8GB", "8 GB and less"),
+        name => (name, ""),
     }
 }
 

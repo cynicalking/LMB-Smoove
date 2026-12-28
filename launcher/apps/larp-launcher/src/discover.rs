@@ -133,7 +133,11 @@ fn query_dualsense_connected() -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VersionManifest {
+    /// The LMB version this build is made from.
     pub version: String,
+    /// This build's own version.
+    #[serde(default)]
+    pub build: Option<String>,
     #[serde(default)]
     pub min_launcher: Option<String>,
     #[serde(default)]
@@ -157,6 +161,7 @@ pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
         .to_string();
     Ok(VersionManifest {
         version,
+        build: v.get("build").and_then(|x| x.as_str()).map(Into::into),
         min_launcher: v
             .get("min_launcher")
             .and_then(|x| x.as_str())

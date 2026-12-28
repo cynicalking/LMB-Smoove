@@ -2095,6 +2095,8 @@ impl Drop for State {
     }
 }
 
+const WINDOW_CULL: &str = "a1f6cdf8874960a9";
+
 impl State {
     /// Flushes this list's local draw/dispatch tallies into the global atomic
     /// counters (`DRAWN` / `DISPATCHED`), called at list close, clear, and drop.
@@ -6039,6 +6041,9 @@ impl State {
         if kind == USER_ZERO {
             return 0;
         }
+        if kind == larp_shader::emit::USER_WINDOW_NIGHT {
+            return crate::WINDOW_NIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
@@ -6861,11 +6866,11 @@ impl State {
                     self.scratch.values = v;
                 }
             }
-            if let Some(param) = stage.layer_constants {
-                let values = crate::tonemap::constants();
+            if let Some((param, layer)) = stage.layer_constants {
+                let values = layer.values();
                 let bytes = std::mem::size_of_val(&values);
                 let Some((gpu, mapped)) = list.scratch(bytes as u64) else {
-                    once!("draw: dropped, no scratch space for the HDR layer CBV");
+                    once!("draw: dropped, no scratch space for the layer's own constants");
                     return false;
                 };
                 // SAFETY: the list owns this aligned upload allocation until GPU completion.
@@ -6873,7 +6878,6 @@ impl State {
                     std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), mapped, bytes);
                     self.sent.set(list, compute, param, Arg::Cbv, gpu);
                 }
-                crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.scratch.made = made;
             if !stage.flat_tables.is_empty() {
@@ -8525,6 +8529,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if p.hair_resolve {
+            self.note_hair_tables();
+        }
         let use_bind_plan = bind_plan_enabled();
         let read_only = crate::perf_flags::store_provenance() && p.uber.is_none() && !p.stages.is_empty()
             && p.stages.iter().all(|s| {
@@ -8604,6 +8611,10 @@ impl State {
         if gather.before {
             crate::barriers::sync_wait(list);
         }
+        let window_cull = p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         crate::barriers::mark_dispatch(list, read_only, resource_free);
         if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
             // More than the host runs in one dimension: in parts.
@@ -8629,6 +8640,9 @@ impl State {
                 self.flicker_batch_cull(list, p, Some([x, y, z]), None);
             }
             self.run_uber(list, Some(p), true, || unsafe { list.list.Dispatch(x, y, z) });
+        }
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
         }
         if gather.after {
             crate::barriers::sync_wait(list);
@@ -8701,6 +8715,11 @@ impl State {
             p.raw_executed(list, program, token, boot, self.host_pipeline);
         }
         if crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_view(true, slot, dwords), boot) {
+            self.set_again(list);
+        }
+        if program == crate::rrraw::state::MATERIAL
+            && crate::rrraw::guides::kept_finish::dispatched(list, &|slot, dwords| self.raw_view(true, slot, dwords))
+        {
             self.set_again(list);
         }
     }
@@ -10941,11 +10960,11 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         compute: bool,
-        target: crate::tonemap::VignetteCbTarget,
+        target: crate::vignette::VignetteCbTarget,
     ) {
         use crate::pipeline::host::UserDataStep;
 
-        if !crate::tonemap::vignette_off_now() {
+        if !crate::vignette::off_now() {
             return;
         }
         let Some(stage) = p.stages.last() else {
@@ -13742,6 +13761,28 @@ impl State {
         }
     }
 
+    /// The bound pipeline is the pass that puts hair into the G-buffer: its
+    /// table names the hair's two colour textures (`crate::hairtables`).
+    #[cold]
+    #[inline(never)]
+    fn note_hair_tables(&self) {
+        let (slot, places) = crate::hairtables::VIEWS_AT;
+        crate::hairtables::note(|| {
+            places.map(|dwords| {
+                let heap = match self.heaps[0] {
+                    0 => return None,
+                    h => crate::descriptor::heap(h as This),
+                };
+                let (heap_start, heap_end) = heap.checked_view_bounds()?;
+                let Root::Table(base) = self.roots_ref(true).get(slot)? else {
+                    return None;
+                };
+                let handle = crate::rrhit::checked_descriptor_handle(*base, dwords, heap_start, heap_end)?;
+                crate::descriptor::view_safe(handle, heap.owns_memory())
+            })
+        });
+    }
+
     fn capture_resolve_camera(&self, list: &HostList, rr_frame: Option<u64>, unconditional: bool) {
         let rr = crate::dlss::rr_active();
         let fg = unconditional && crate::dlssfg::wants_synced_camera() && !crate::rrraw::state::boot_mode();
@@ -13973,6 +14014,9 @@ impl State {
             ));
             return dropped(Reason::PipelineMismatch);
         }
+        if p.hair_resolve {
+            self.note_hair_tables();
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find_held(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -14115,7 +14159,8 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                match indirect_bound_split(list, (&args.buffer, offset)) {
+                let hash = p.stages.first().map_or("", |stage| stage.shader.hash.as_str());
+                match indirect_bound_split(list, (&args.buffer, offset), hash) {
                     Some((buf, at)) => (Some(buf), at, stride),
                     None => {
                         why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -14238,6 +14283,10 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let window_cull = kind == DISPATCH && p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         list.mark_work();
         let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
             counter.as_ref().zip(p.raw_program()).and_then(|((counter, address), program)| {
@@ -14306,6 +14355,9 @@ impl State {
                 // ExecuteIndirect CONSTANT overwrote `param` on the GPU.
                 self.sent.forget(false, param);
             }
+        }
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
         }
         if gather.after {
             crate::barriers::sync_wait(list);
@@ -14462,8 +14514,8 @@ fn stage_heap_structures(list: &HostList, hash: &str) -> bool {
 }
 
 #[inline(never)]
-fn indirect_bound_split(list: &HostList, source: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
-    crate::indirect::bound_split(list, source)
+fn indirect_bound_split(list: &HostList, source: (&ID3D12Resource, u64), hash: &str) -> Option<(ID3D12Resource, u64)> {
+    crate::indirect::bound_split(list, source, hash)
 }
 
 #[inline(never)]
@@ -18294,7 +18346,7 @@ mod nvapi_views_tests {
         //   [0x00..0x08): s[4:5] secondary blend params (preserved live)
         //   [0x10..0xE4): 212-byte radial falloff + vertical/horizontal gradient block (-576 vs PS_Composite)
         //   [0xF0..0x100): s[76:79] (1/width, 1/height, width, height) (preserved live)
-        let target = crate::tonemap::vignette_cb_target(crate::tonemap::BILATERAL_GRID_SHADER)
+        let target = crate::vignette::vignette_cb_target(crate::vignette::BILATERAL_GRID_SHADER)
             .expect("bilateral grid CS target");
         assert_eq!((target.table_slot, target.entry_idx, target.patch_start), (1, 4, 16));
         let patch_end = target.patch_start + COMPOSITE_CB4_PATCH_LEN;

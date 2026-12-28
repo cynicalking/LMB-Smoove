@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod commit;
+pub mod outputdetail;
 pub(crate) mod trim;
 
 /// What may be done with a pool's memory when the use nears the target
@@ -1721,7 +1722,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LEDGER_DEBT],
         mb(c[LEDGER_DEBT_BYTES]),
         c[LEDGER_RELIEF],
-    ) + &trim::summary_line() + &commit::summary_line()
+    ) + &trim::summary_line() + &commit::summary_line() + &outputdetail::summary_line()
 }
 
 #[cfg(test)]

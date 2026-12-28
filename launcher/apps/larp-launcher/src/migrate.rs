@@ -3,7 +3,7 @@
 use super::*;
 use larp_settings::{
     lmb_config::{
-        ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, CANONICAL_GAME_KEYS, LmbConfig, TomlValue,
+        ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, CANONICAL_GAME_KEYS, LmbConfig, TomlValue, tone_mapper,
     },
     store::Ini,
 };
@@ -437,18 +437,10 @@ fn migrate_from_legacy_locked(
                     }
                 }
                 "hdr_tonemap" => {
-                    let tm = v.to_ascii_lowercase();
+                    let tm = tone_mapper(v);
                     if matches!(
                         tm.as_str(),
-                        "renodrt"
-                            | "renodx"
-                            | "psychov"
-                            | "aces"
-                            | "dice"
-                            | "reinhard"
-                            | "off"
-                            | "game"
-                            | "vanilla"
+                        "photopic_drt" | "vanilla" | "vanilla_plus" | "psychov" | "sdr" | "off"
                     ) {
                         cfg.display.hdr_tonemap = tm;
                         report.migrated_keys.push("display.hdr_tonemap".into());
@@ -1381,7 +1373,7 @@ dlc_old = 1
         assert_eq!(cfg.meta.profile, "ps5-pro");
         assert_eq!(cfg.meta.cache_dir, r"D:\Games\Cache");
         assert!(cfg.display.hdr);
-        assert_eq!(cfg.display.hdr_tonemap, "game");
+        assert_eq!(cfg.display.hdr_tonemap, "vanilla");
         assert_eq!(cfg.graphics.movies, "off");
         assert!(
             !cfg.graphics.vignette,

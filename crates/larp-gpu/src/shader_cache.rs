@@ -2069,12 +2069,12 @@ mod incremental_cert_tests {
                 rules: rules_new,
                 translated_blake3: *blake3::hash(&new_payload).as_bytes(),
             });
-            old_blob_names.push(crate::pipeline::test_blob_name_with_hdr(
+            old_blob_names.push(crate::pipeline::test_blob_name(
                 "graphics",
                 b"root",
                 &[&old_s.dxil],
                 "state",
-                false,
+                None,
             ));
             containers.push(c);
             old_shaders.push(old_s);
@@ -2132,12 +2132,12 @@ mod incremental_cert_tests {
             assert_eq!(served, new_shaders[i]);
             assert_eq!(entry.unwrap().read_dxil().as_deref(), Some(&new_shaders[i].dxil[..]));
             if i >= 6 {
-                let new_blob_name = crate::pipeline::test_blob_name_with_hdr(
+                let new_blob_name = crate::pipeline::test_blob_name(
                     "graphics",
                     b"root",
                     &[&served.dxil],
                     "state",
-                    false,
+                    None,
                 );
                 assert_eq!(
                     new_blob_name, old_blob_names[i],

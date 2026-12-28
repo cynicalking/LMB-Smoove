@@ -44,6 +44,212 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
 &[
+    // CS_Visibility (369cbe906ea72764), the particle emitters' counts. Its two nested loops run
+    // over counts read from constants (512 emitters in groups of 64, 3 views): with counts of
+    // other data in their place, 4,096 x 4,096 rounds held the card in one thread group until
+    // Windows reset it. The groups of emitters end at 64 (s_min_u32 s94, s94, 64 after the
+    // title's own two instructions, moved up over the s_waitcnt before them), the views at 32
+    // (their bit is taken from the index's low 5 bits). No count the title makes changes.
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x98, to: 0xa4, every_host: true, words: &[0x8102_BF25, 0x905E_8602, 0x83DE_C05E] },
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x114, to: 0x118, every_host: true, words: &[0x83A4_A024] },
+    // And its three reads of an emitter's alive count, from which the collision programs
+    // subtract the particles they kill: an emitter whose update did not run would be below 0,
+    // which as unsigned asks for 2^26 groups in the next frame. Each takes max(count, 0) as
+    // signed (v_max_i32 of v3, v13, v4) in the place of an s_waitcnt.
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x3a0, to: 0x3a4, every_host: true, words: &[0x2406_0680] },
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x418, to: 0x41c, every_host: true, words: &[0x241A_1A80] },
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x55c, to: 0x560, every_host: true, words: &[0x2408_0880] },
+    // CS_Slod_BatchCull and its five siblings: the far trees and plants. Each group of 64 threads
+    // adds the plants it keeps to its batch's draw arguments (`buffer_atomic_add` on the count),
+    // then its first lane alone takes the group off the batch's count of groups still at work, and
+    // the group that was the last one packs the counts (plants, by 16, to instances). On the
+    // console the group is one wave: every lane's adds come before the first lane's. In two host
+    // waves of 32 the first half could take the group off while the second still had plants to add:
+    // counts were packed too early and up to 16 plants of a batch went missing for a frame (about
+    // 1 frame in 12 for a batch watched, 0 in 1064 with the halves waiting). `s_barrier` where the
+    // halves meet: before the first lane's branch, in the room of the wait before `ds_write_b32`
+    // (which the translation drops), and in place of `s_waitcnt_vscnt` before the result is read.
+    // From manupa14's pull request 571 of larp-more-better.
+    // CS_Slod_BatchCull (1c4b3c0547e3e6fa).
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4ee8,
+        to: 0x4f1c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5108, // s_add_i32 s8, s8, s81
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4f30,
+        to: 0x4f34,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ImposterOnly (651c3e09492461e5).
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x26c8,
+        to: 0x26fc,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_2723, // s_add_i32 s8, s35, s39
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_4A08, // s_add_i32 s8, s8, s74
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x2710,
+        to: 0x2714,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCullReflect (038bdace6570bb21).
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchNoCull (508bd37c5156bbe2).
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInst (a80875c42562d595).
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4808,
+        to: 0x483c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4850,
+        to: 0x4854,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInstInv (67988243e32ad516).
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4800,
+        to: 0x4834,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4848,
+        to: 0x484c,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
     // (#533). Full resolution dispatches four groups per tile. Half resolution
     // still doubles coordinates.
@@ -1607,6 +1813,54 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         every_host: false,
         words: &[0xBE83_0380, 0x7E0A_0305, 0xBF80_0000], // s_mov_b32 s3, 0; v_mov_b32 v5, v5; s_nop 0
     },
+    // 2620618869072a85, CS_RTConstantCostShadowsTileClassificationNormalCones: it goes through the ray-traced lamps
+    // of a tile of 16x16 pixels twice. The first loop weighs them and keeps the weights, 16 halves in v23..v30; the
+    // second puts each into the queue its share of all the weights earns, by how many rays. Both stop at 16
+    // (`v_cmp_gt_i32 .., 16, v52` at 0xbb4, `.., 16, v38` at 0x255c), so in the list's order, not by strength, a
+    // tile's 17th lamp and those after it are never traced. Their place in the table of what is lit stays 0, and
+    // CS_ShadowMaskPrunePrescalarizedLightMask (307e048e4cdd99d4) takes the lamp from the tile: squares without its
+    // light, on edges first, whose tiles reach through more depth and so hold more lamps (a petrol station by night,
+    // 62 lamps traced). The second loop now goes on to 64, and what has no weight kept goes to the queue of the
+    // fewest rays (class 8, CS_TraceShadowRays_Eighth: one group for the tile), denoised like the others. The
+    // first loop is as it was: the shares of the first 16 stay the title's.
+    //
+    // For that a slot of 16 and more gets a negative weight, which the title reads as "all lit the frame before: the
+    // fewest rays". Room for it comes from the last two of the 16 compares: slots 14 and 15 are the halves of v30,
+    // chosen by a shift of (slot & 1) * 16. The negative one is the inline 0.15915494 (0x3e22f983), whose low half
+    // is -45152.0 as a half float: also far over the share (0.025) from which a tile is denoised.
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x255c,
+        to: 0x2564,
+        every_host: true,
+        words: &[0xD484_0002, 0x0002_4CC0], // 255c v_cmp_gt_i32 s[2:3], 64, v38
+    },
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x26b0,
+        to: 0x26f0,
+        every_host: true,
+        words: &[
+            0x3456_4C84, // 26b0 v_lshlrev_b32 v43, 4, v38
+            0xD4C3_0000, // 26b4 v_cmp_le_u32 s[0:1], 14, v38
+            0x0002_4C8E,
+            0x2C56_3D2B, // 26bc v_lshrrev_b32 v43, v43, v30: by the low five bits, 0 or 16
+            0xD501_002A, // 26c0 v_cndmask_b32 v42, v42, v43, s[0:1]
+            0x0002_572A,
+            0xD4C1_0000, // 26c8 v_cmp_lt_u32 s[0:1], 15, v38
+            0x0002_4C8F,
+            0x4A4C_4C81, // 26d0 v_add_nc_u32 v38, 1, v38 (the title's at 0x26cc)
+            0xD501_002A, // 26d4 v_cndmask_b32 v42, v42, 0.15915494, s[0:1]
+            0x0001_F12A,
+            0xCC20_012B, // 26dc v_fma_mix_f32 v43, abs(sel_lo(v42)), v32, 0 (the title's at 0x26d8)
+            0x0A02_412A,
+            0xD4CC_0000, // 26e4 v_cmp_gt_f16 s[0:1], 0, v42 (0x26e0)
+            0x0002_5480,
+            0x0E58_592B, // 26ec v_mul_legacy_f32 v44, v43, v44 (0x26e8)
+        ],
+    },
     // The shadow-mask atlas of the ray-traced local shadows' constant-cost path (issue #2806):
     // 8x8 tiles of bytes that the tiled lighting (TL_PS_*, e.g. 1cd9bc634417a981) reads as a
     // plain visibility, byte / 255 (or two 4-bit ones), and that the passes of that path write
@@ -1614,9 +1868,11 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // pixel (class 3, value 0: 0xC0) is then lit at 192/255, so in tiles with an atlas block the
     // shadow is lost and only the tiles whose table entry is 0 stay dark: the 16x16 screen-pixel
     // blocks around local lights at `rt_local_shadows` medium and above. The layer's layout is
-    // `round(63 sqrt(v)) << 2 | min(class, 3)`, which the lighting reads to within 3/255 of
-    // sqrt(v), and every writer and reader of the atlas takes it: the seven replacements of the
-    // path (shaders/replace: 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
+    // `round(63 v) << 2 | min(class, 3)`, which the lighting reads to within 5/255 of v. The value
+    // is v and not its square root (from Fidelity): the lighting does not square what it reads, so
+    // a root shows a pixel 5% lit as 22% and amplifies the ray noise of the darker half of a soft
+    // shadow. Every writer and reader of the atlas takes it: the seven programs of the path the IR
+    // rule changes (`SHADOW_ATLAS_LAYOUT`: 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
     // 07c93bfb77fecebb, dbdbf36298727135, b1eb5db361c10621, c07823591d4c66c0) and the two
     // translated programs below. Found by the instructions the layout is made of, in every
     // compute program the title built in a run at that setting: the store
@@ -1632,11 +1888,20 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // at 0x6404 and 0x6410, `v[5:8]`: v5 = `v_cvt_u32_f32` of `v_fma_f32 v5, 63.0, sqrt, 0.5`
     // (0x60d0-0x60ec), copied to v6..v8 (0x63b8-0x63d0) and not written in between. That is
     // `round(63 sqrt(v))` with class 0, the console's layout with no class bits; in the layer's it
-    // is that value << 2. The stretch 0x60d8..0x60f0 makes room for the shift: of its two
+    // is `round(63 v) << 2`: the root at 0x60d0, which only the `v_fma_f32` reads, becomes a move.
+    // The stretch 0x60d8..0x60f0 makes room for the shift: of its two
     // `s_mov_b64 .., exec` (0x60d8 into s[36:37], 0x60dc into s[6:7]), which save the same exec,
     // the second goes, and its one read, `s_mov_b64 exec, s[6:7]` at 0x6318, reads s[36:37],
     // which nothing writes after 0x60d8 (its one other read is `s_bcnt1_i32_b64` at 0x61dc).
     // Every path to the stores runs 0x60d8..0x60f0, and nothing branches into it.
+    Code {
+        len: 29632,
+        fnv: 0x40c3_10aa_bce1_82f4,
+        from: 0x60d0,
+        to: 0x60d4,
+        every_host: true,
+        words: &[0x7E0A_0305], // 60d0 v_mov_b32 v5, v5: v (v_sqrt_f32 v5, v5)
+    },
     Code {
         len: 29632,
         fnv: 0x40c3_10aa_bce1_82f4,
@@ -1677,7 +1942,25 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // which `s_and_b32` sets to s39 != 0 and `s_mov_b32` leaves, is the same. s0 is read nowhere
     // else before it is written again (0x6d4c on the path through 0x6cf8, 0x6f40 on the path
     // that branches to 0x6f1c; nothing branches into 0x6cd4..0x6cf0), so the two `s_and_b32`
-    // become one, `s_and_b32 s39, s80, exec_lo`.
+    // become one, `s_and_b32 s39, s80, exec_lo`. Both roots go too, so the pair is in one layout:
+    // 0x6ccc (v9, read by the `v_fma_f32` at 0x6cdc alone: 0x6d14 and 0x6f64 write it before any
+    // other read) and 0x6f50 (v6, read by the `v_fma_f32` at 0x6f74 alone).
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6ccc,
+        to: 0x6cd0,
+        every_host: true,
+        words: &[0x7E12_0309], // 6ccc v_mov_b32 v9, v9: v (v_sqrt_f32 v9, v9)
+    },
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6f50,
+        to: 0x6f54,
+        every_host: true,
+        words: &[0x7E0C_0307], // 6f50 v_mov_b32 v6, v7: v (v_sqrt_f32 v6, v7)
+    },
     Code {
         len: 32896,
         fnv: 0x342a_9848_c7dc_1377,
@@ -1703,6 +1986,78 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[
             0xD76F_0006, // 6f94 v_lshl_or_b32 v6, v6, 2, v7 (v6, v7, 6, v6)
             0x041D_0506,
+        ],
+    },
+    // The two denoisers of the shadow-mask atlas, b1eb5db361c10621 and c07823591d4c66c0 (from
+    // Fidelity). Where a pixel's penumbra is wide, a lane adds the values of eight others of its
+    // 8x8 group to its own and stores the sum of the nine (the last add at 0x2418 and 0x23e0). The
+    // nine are means of 0..1, so the sum goes to 9: every wide penumbra above 1/9 lit was stored as
+    // fully lit or past the value's six bits. The mean is stored: the last add jumps to a stretch in
+    // the padding behind `s_endpgm`, which adds, multiplies by 1/9 and jumps back.
+    Code {
+        len: 9536,
+        fnv: 0xb4e6_f7a4_f66f_a67a,
+        from: 0x2418,
+        to: 0x241c,
+        every_host: true,
+        words: &[0xBF82_0015], // 2418 s_branch 0x2470
+    },
+    Code {
+        len: 9536,
+        fnv: 0xb4e6_f7a4_f66f_a67a,
+        from: 0x2470,
+        to: 0x2480,
+        every_host: true,
+        words: &[
+            0x060A_010B,              // 2470 v_add_f32 v5, v11, v0 (the title's at 0x2418)
+            0x100A_0AFF, 0x3DE3_8E39, // 2474 v_mul_f32 v5, 1/9, v5
+            0xBF82_FFE7,              // 247c s_branch 0x241c
+        ],
+    },
+    Code {
+        len: 9536,
+        fnv: 0xc068_29c0_7137_5be2,
+        from: 0x23e0,
+        to: 0x23e4,
+        every_host: true,
+        words: &[0xBF82_0015], // 23e0 s_branch 0x2438
+    },
+    Code {
+        len: 9536,
+        fnv: 0xc068_29c0_7137_5be2,
+        from: 0x2438,
+        to: 0x2448,
+        every_host: true,
+        words: &[
+            0x060A_010B,              // 2438 v_add_f32 v5, v11, v0 (the title's at 0x23e0)
+            0x100A_0AFF, 0x3DE3_8E39, // 243c v_mul_f32 v5, 1/9, v5
+            0xBF82_FFE7,              // 2444 s_branch 0x23e4
+        ],
+    },
+    // c07823591d4c66c0 takes half tiles from a list, so the two 4-pixel columns of a group's 8x8
+    // may be tiles far apart on the screen. The title holds the eight reads to the group (0..7);
+    // held to the lane's own half they no longer mix the two. v9 and v11 are free there: each is
+    // written before its next read (0x225c, 0x2288).
+    Code {
+        len: 9536,
+        fnv: 0xc068_29c0_7137_5be2,
+        from: 0x2228,
+        to: 0x2230,
+        every_host: true,
+        words: &[
+            0x3612_0084, // 2228 v_and_b32 v9, 4, v0: the half's first column
+            0x240E_0F09, // 222c v_max_i32 v7, v9, v7 (v_med3_i32 v7, v7, 0, 7)
+        ],
+    },
+    Code {
+        len: 9536,
+        fnv: 0xc068_29c0_7137_5be2,
+        from: 0x2268,
+        to: 0x2270,
+        every_host: true,
+        words: &[
+            0x3816_0083, // 2268 v_or_b32 v11, 3, v0: the half's last column
+            0x2210_110B, // 226c v_min_i32 v8, v11, v8 (v_med3_i32 v8, v8, 0, 7)
         ],
     },
     // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
@@ -1911,6 +2266,13 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code { len: 57152, fnv: 0x819b5549368af520, from: 0xb3f8, to: 0xb404, every_host: true, words: &[0x7e000f07, 0xd7460000, 0x04010300] },
     Code { len: 65216, fnv: 0x4c0445eed7734714, from: 0xd370, to: 0xd37c, every_host: true, words: &[0x7e000f07, 0xd7460000, 0x04010300] },
     Code { len: 14976, fnv: 0xaaea44c8ba0b0c9e, from: 0x4ac, to: 0x4b8, every_host: true, words: &[0x7e220f0f, 0xd7460011, 0x04450311] },
+    // CS_DepthProcessingHBO (2f03a2df10503cef) stores two four-bit fields for each tile of 16 x 16 pixels, which the
+    // sun's shadow rays go by. The upper one's sum can pass 15; shifted up whole it spilled past the byte, which is
+    // then cut to 255: "no shadow here", for the whole tile. Held to four bits before the shift. From nerofrizzy's
+    // Whiskey v0.1.1 by way of Kelvaroq and 808squigg's Fidelity on Hustler (GPL-3.0-or-later).
+    // s_and_b32 s9, s20, 15; then s_lshl4_add_u32 s46, s9, s8
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, from: 0x1330, to: 0x1334, every_host: true, words: &[0x8709_8F14] },
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, from: 0x1354, to: 0x1358, every_host: true, words: &[0x98AE_0809] },
 
 ]
 }

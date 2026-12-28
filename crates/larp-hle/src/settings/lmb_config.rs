@@ -23,6 +23,7 @@ pub const CANONICAL_SECTIONS: &[&str] = &[
     "addons",
     "ui",
     "achievements",
+    "smoove",
     "overrides",
 ];
 
@@ -1312,8 +1313,13 @@ pub fn toml_to_engine_game_value(key: &str, val: &LmbValue) -> Option<String> {
             Some(if b { "on" } else { "off" }.to_owned())
         }
         _ => {
-            if let LmbValue::Bool(on) = val {
-                return Some(if *on { "on" } else { "off" }.to_owned());
+            match val {
+                LmbValue::Bool(on) => return Some(if *on { "on" } else { "off" }.to_owned()),
+                // The launcher's sliders and a hand-edited file write numbers; only quoted ones were read here, and
+                // `renodx_ui_nits = 150` did nothing.
+                LmbValue::Int(n) => return Some(n.to_string()),
+                LmbValue::Float(n) => return Some(n.to_string()),
+                _ => {}
             }
             let s = val.as_str()?;
             let t = s.trim();
@@ -1324,6 +1330,31 @@ pub fn toml_to_engine_game_value(key: &str, val: &LmbValue) -> Option<String> {
             }
         }
     }
+}
+
+/// The switches of what LMB Smoove adds (`[smoove]`), each as the registry has it. `auto` is what the engine does
+/// without the switch, and a value the registry does not know is left out.
+fn smoove_vars(doc: &LmbDocument) -> Vec<(&'static str, String)> {
+    use larp_settings_core::registry::{Backend, REGISTRY};
+    REGISTRY
+        .iter()
+        .filter(|def| def.section == "smoove")
+        .filter_map(|def| {
+            let Backend::Engine(var) = def.backend else { return None };
+            let text = match doc.get(def.section, def.key)? {
+                LmbValue::Bool(on) => if *on { "1" } else { "0" }.to_owned(),
+                LmbValue::Int(n) => n.to_string(),
+                LmbValue::Float(n) => n.to_string(),
+                LmbValue::Str(s) => s.trim().to_ascii_lowercase(),
+                LmbValue::Array(_) => return None,
+            };
+            if !def.accepts(&text) {
+                tracing::warn!("settings: [smoove] {} = {text} is not one of its values and is left out", def.key);
+                return None;
+            }
+            (text != "auto").then_some((var, text))
+        })
+        .collect()
 }
 
 /// Converts an engine `SETTINGS` text choice into the canonical `LmbValue` for `lmb.toml`.
@@ -1529,8 +1560,6 @@ pub(super) fn panel_corner_choice(raw: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) const HDR_BRIGHTNESS_RANGE: (f64, f64) = (0.25, 4.0);
-
 fn parse_sync_interval_setting(value: Option<&LmbValue>) -> Option<u32> {
     match value? {
         LmbValue::Int(n) if *n >= 0 => Some((*n).clamp(0, 4) as u32),
@@ -1547,11 +1576,6 @@ fn parse_sync_interval_setting(value: Option<&LmbValue>) -> Option<u32> {
 
 fn forced_sync_interval(value: Option<&LmbValue>) -> Option<u32> {
     parse_sync_interval_setting(value).filter(|&refreshes| refreshes > 0)
-}
-
-pub(super) fn hdr_brightness_choice(raw: f64) -> Option<String> {
-    let (min, max) = HDR_BRIGHTNESS_RANGE;
-    (raw.is_finite() && (min..=max).contains(&raw)).then(|| format!("{raw:.2}"))
 }
 
 pub(super) fn sharpen_mode_choice(raw: &str) -> Option<&'static str> {
@@ -1692,9 +1716,6 @@ pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
         if matches!(wm.as_str(), "borderless" | "windowed" | "fullscreen") {
             out.insert("display_mode".to_owned(), wm);
         }
-    }
-    if let Some(brightness) = doc.get_f64("display", "hdr_brightness").and_then(hdr_brightness_choice) {
-        out.insert("hdr_brightness".to_owned(), brightness);
     }
     if let Some(mode) = doc.get_str("graphics", "sharpen_mode").as_deref().and_then(sharpen_mode_choice) {
         out.insert("sharpen_mode".to_owned(), mode.to_owned());
@@ -1866,10 +1887,6 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
         "frame_warp" => {
             let on = to.and_then(parse_tolerant_bool).unwrap_or(false);
             doc.set("graphics", "frame_warp", LmbValue::Str(if on { "on" } else { "off" }.to_owned()));
-        }
-        "hdr_brightness" => {
-            let brightness = to.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| hdr_brightness_choice(*v).is_some());
-            doc.set("display", "hdr_brightness", LmbValue::Float(brightness.unwrap_or(1.0)));
         }
         "sharpen_mode" => {
             let mode = to.and_then(sharpen_mode_choice).unwrap_or("cas");
@@ -2062,6 +2079,10 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
     };
 
+    for (var, value) in smoove_vars(doc) {
+        push(var, value);
+    }
+
     if let Some(cache_dir) = doc.get_str("meta", "cache_dir") {
         let trimmed = cache_dir.trim();
         if !trimmed.is_empty() {
@@ -2124,9 +2145,6 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
             push("LARP_HDR_MAX_NITS", peak.to_string());
             push("LARP_HDR_PEAK_NITS", peak.to_string());
         }
-    }
-    if let Some(brightness) = doc.get_f64("display", "hdr_brightness").and_then(hdr_brightness_choice) {
-        push("LARP_HDR_BRIGHTNESS", brightness);
     }
     if let Some(bg_fps) = doc.get_i64("display", "background_fps").filter(|fps| *fps >= 0) {
         push(larp_gpu::frame::UNFOCUSED_FPS_VAR, bg_fps.to_string());
@@ -2693,7 +2711,6 @@ mod tests {
     fn native_pc_port_keys_roundtrip_and_reach_startup() {
         let mut doc = LmbDocument::new();
         for (key, value) in [
-            ("hdr_brightness", "1.35"),
             ("sharpen_mode", "cas"),
             ("ds_haptics", "0"),
             ("ds_triggers", "0"),
@@ -2704,14 +2721,12 @@ mod tests {
         }
         let doc = LmbDocument::parse(&doc.serialize());
         let menu = read_menu_values(&doc);
-        assert_eq!(menu["hdr_brightness"], "1.35");
         assert_eq!(menu["sharpen_mode"], "cas");
         assert_eq!(menu["ds_haptics"], "0");
         assert_eq!(menu["ds_triggers"], "0");
         assert_eq!(menu["display_mode"], "fullscreen");
         let plan = build_startup_plan(&doc, false);
         let vars: BTreeMap<&str, &str> = plan.menu_vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        assert_eq!(vars.get("LARP_HDR_BRIGHTNESS"), Some(&"1.35"));
         assert_eq!(vars.get("LARP_SHARPEN_MODE"), Some(&"cas"));
         assert_eq!(vars.get("LARP_DS_HAPTICS"), Some(&"0"));
         assert_eq!(vars.get("LARP_DS_TRIGGERS"), Some(&"0"));
@@ -2721,19 +2736,14 @@ mod tests {
     #[test]
     fn cleared_pc_port_keys_fall_back_to_their_defaults() {
         let mut doc = LmbDocument::new();
-        for key in ["hdr_brightness", "sharpen_mode", "display_mode", "pad_first_person", "ds_haptics"] {
+        for key in ["sharpen_mode", "display_mode", "pad_first_person", "ds_haptics"] {
             set_menu_value(&mut doc, key, None);
         }
-        set_menu_value(&mut doc, "hdr_brightness", Some("9.0"));
         let doc = LmbDocument::parse(&doc.serialize());
-        assert_eq!(doc.get_f64("display", "hdr_brightness"), Some(1.0));
         assert_eq!(doc.get_str("graphics", "sharpen_mode").as_deref(), Some("cas"));
         assert_eq!(doc.get_str("display", "window_mode").as_deref(), Some("borderless"));
         assert_eq!(doc.get_str("controls", "pad_first_person").as_deref(), Some("off"));
         assert_eq!(doc.get_bool("controls", "ds_haptics"), Some(true));
-        for (raw, expected) in [(0.5, Some("0.50")), (4.0, Some("4.00")), (0.2, None), (f64::NAN, None)] {
-            assert_eq!(hdr_brightness_choice(raw).as_deref(), expected);
-        }
         for (raw, expected) in [("NIS", Some("nis")), (" fidelityfx ", Some("cas")), ("xess", None)] {
             assert_eq!(sharpen_mode_choice(raw), expected);
         }
@@ -3035,9 +3045,63 @@ vignette = true
         })
     }
 
+    /// What a file gives the engine, one line each, to compare two files.
     #[test]
-    fn numeric_hdr_vignette_survives_unrelated_native_and_f10_writes() {
-        let mut doc = LmbDocument::parse("[graphics]\nvignette = true\n[graphics.game]\nhdr_vignette = \"0.50\"\nmotion_blur = \"on\"\n");
+    #[ignore = "prints; wants a settings file in LMB_PLAN_OF"]
+    fn the_startup_plan_of_a_file() {
+        let text = std::fs::read_to_string(std::env::var("LMB_PLAN_OF").expect("LMB_PLAN_OF names a file")).unwrap();
+        let doc = LmbDocument::from_file_text(&text);
+        let mut lines: Vec<String> = build_startup_plan(&doc, false)
+            .resolve(|_| false)
+            .into_iter()
+            .map(|change| match change {
+                StartupEnv::Override(k, v) => format!("{k}={v}"),
+                StartupEnv::Menu(k, v) => format!("{k}={v}"),
+                StartupEnv::Unset(k) => format!("{k} taken out"),
+            })
+            .chain(read_game_settings(&doc).into_iter().map(|(k, v)| format!("setting {k}={v}")))
+            .collect();
+        lines.sort();
+        for line in lines {
+            println!("PLAN {line}");
+        }
+    }
+
+    #[test]
+    fn what_smoove_adds_reaches_its_switches_and_an_override_wins() {
+        let vars = |toml: &str| {
+            build_startup_plan(&LmbDocument::parse(toml), false)
+                .resolve(|_| false)
+                .into_iter()
+                .filter_map(|change| match change {
+                    StartupEnv::Override(k, v) => Some((k, v)),
+                    StartupEnv::Menu(k, v) => Some((k.to_owned(), v)),
+                    StartupEnv::Unset(_) => None,
+                })
+                .collect::<HashMap<String, String>>()
+        };
+        let set = vars("[smoove]\ntree_reach = \"2.5\"\ngi_steady = false\ntexture_ask = 300\nlamp_rays = \"auto\"\nsun_rays = \"off\"\nreal_houses = \"9\"\n");
+        assert_eq!(set.get("LARP_TREE_REACH").map(String::as_str), Some("2.5"));
+        assert_eq!(set.get("LARP_GI_STEADY").map(String::as_str), Some("0"));
+        assert_eq!(set.get("LARP_TEXTURE_ASK").map(String::as_str), Some("300"));
+        assert_eq!(set.get("LARP_SUN_RAYS").map(String::as_str), Some("off"));
+        assert_eq!((set.get("LARP_RR_LAMPS"), set.get("LARP_REAL_HOUSES")), (None, None));
+        let set = vars("[smoove]\ntree_reach = \"2.5\"\n[overrides]\nLARP_TREE_REACH = \"1\"\n");
+        assert_eq!(set.get("LARP_TREE_REACH").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn a_renodx_number_counts_with_and_without_quotes() {
+        for toml in ["[graphics.game]\nrenodx_ui_nits = 150\nrenodx_exposure = 0.95\n", "[graphics.game]\nrenodx_ui_nits = \"150\"\nrenodx_exposure = \"0.95\"\n"] {
+            let game: HashMap<_, _> = read_game_settings(&LmbDocument::parse(toml)).into_iter().collect();
+            assert_eq!(game.get("renodx_ui_nits").map(String::as_str), Some("150"), "{toml}");
+            assert_eq!(game.get("renodx_exposure").map(String::as_str), Some("0.95"), "{toml}");
+        }
+    }
+
+    #[test]
+    fn a_renodx_strength_survives_unrelated_native_and_f10_writes() {
+        let mut doc = LmbDocument::parse("[graphics]\nvignette = true\n[graphics.game]\nrenodx_vignette = \"50\"\nmotion_blur = \"on\"\n");
         set_menu_value(&mut doc, "sharpen_mode", Some("cas"));
         set_menu_value(&mut doc, "display_mode", Some("fullscreen"));
         set_menu_value(&mut doc, "vignette", Some("1"));
@@ -3046,9 +3110,9 @@ vignette = true
         set_game_setting(&mut doc, "hdr_peak_nits", "1500");
         set_game_setting(&mut doc, "motion_blur", "off");
         let doc = LmbDocument::parse(&doc.serialize());
-        assert_eq!(doc.get_str("graphics.game", "hdr_vignette").as_deref(), Some("0.50"));
+        assert_eq!(doc.get_str("graphics.game", "renodx_vignette").as_deref(), Some("50"));
         let game: BTreeMap<String, String> = read_game_settings(&doc).into_iter().collect();
-        assert_eq!(game.get("hdr_vignette").map(String::as_str), Some("0.50"));
+        assert_eq!(game.get("renodx_vignette").map(String::as_str), Some("50"));
         assert_eq!(game.get("hdr_peak_nits").map(String::as_str), Some("1500"));
     }
 
@@ -3252,33 +3316,31 @@ vignette = true
 
         let loaded = LmbDocument::from_file_text(&doc.to_toml());
         let read: BTreeMap<String, String> = read_game_settings(&loaded).into_iter().collect();
-        assert_eq!(read.get("volumetrics_quality").map(String::as_str), Some("high"));
-
-        let launcher = include_str!("../../../../packaging/frontier-launcher/bin/presets/launcher/PS5 Pro.ini");
-        let snapshots = [include_str!("preset_parity/launcher_s.txt"), include_str!("preset_parity/launcher_x.txt")];
-        for (key, value, encoded) in [("rr_raw", "on", "b:true"), ("rt_ultra", "crisp", "s:crisp")] {
-            let ini_line = format!("launcher.{key} = {value}");
-            assert!(launcher.lines().any(|line| line == ini_line), "{ini_line}");
-            let snapshot_line = format!("ps5-pro|graphics|{key}|{encoded}");
-            for snapshot in snapshots {
-                assert!(snapshot.lines().any(|line| line == snapshot_line), "{snapshot_line}");
-            }
-        }
-        for key in [
-            "directional_shadow_quality",
-            "local_shadow_quality",
-            "ped_max_texture_quality",
-            "ped_prop_max_texture_quality",
-            "weapon_max_texture_quality",
-            "max_tex_upgrades_per_frame",
+        // The console's own profile (Tex2's table), as the title's settings are given it at the start.
+        for (key, value) in [
+            ("bvh_quality", "ultra"),
+            ("rt_directional_shadows", "high"),
+            ("rt_local_shadows", "high"),
+            ("directional_shadow_quality", "low"),
+            ("local_shadow_quality", "low"),
+            ("tree_quality", "medium"),
+            ("texture_streaming_quality", "medium"),
+            ("weapon_max_texture_quality", "medium"),
+            ("vehicle_hd_count", "2"),
         ] {
-            let value = read.get(key).unwrap_or_else(|| panic!("missing boot value for {key}"));
-            let ini_line = format!("{key} = {value}");
-            assert!(launcher.lines().any(|line| line == ini_line), "{ini_line}");
-            let snapshot_line = format!("ps5-pro|graphics.game|{key}|s:{value}");
-            for snapshot in snapshots {
-                assert!(snapshot.lines().any(|line| line == snapshot_line), "{snapshot_line}");
-            }
+            assert_eq!(read.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        // Its shadows at its own rates, and none of what the build adds to the world.
+        let vars = build_startup_plan(&loaded, false).resolve(|_| false);
+        for (var, value) in [
+            ("LARP_SUN_RAYS", "off"),
+            ("LARP_RR_LAMPS", "off"),
+            ("LARP_TREE_REACH", "1"),
+            ("LARP_REAL_HOUSES", "1"),
+            ("LARP_RT_SMALLEST", "off"),
+            ("LARP_UPSCALER_SCALE", "quality"),
+        ] {
+            assert_eq!(set_by(&vars, var).as_deref(), Some(value), "{var}");
         }
     }
 

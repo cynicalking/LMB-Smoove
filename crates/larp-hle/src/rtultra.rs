@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize,
 // Retail build ray-tracing quality table (stride 0x100): High (Q2) and Ultra (Q3) rows.
 const Q2: usize = 0x06B4_D960;
 const Q3: usize = 0x06B4_DA60;
+/// The table's rows, low to ultra; a row starts with its screen probes' spacing in pixels.
+const ROWS: usize = 0x06B4_D760;
+const ROW: usize = 0x100;
 const Q3_PROBE_SPACING: usize = Q3;
 const Q3_PROBE_MULT: usize = Q3 + 0x04;
 const Q3_PROBE_SCALE: usize = Q3 + 0x0C;
@@ -29,7 +32,10 @@ const LIVE_ROUGH: [usize; 3] = [0x06B4_DF70, 0x06B4_DF80, 0x06B4_DF90];
 const LIVE_REMAP: [usize; 3] = [0x0876_E160, 0x0876_E170, 0x0876_E180];
 const GI_TIER: usize = 0x06B4_DEF4;
 const SR_UPSCALE: usize = 0x06B4_DF58;
+/// The least probe spacing the title has seen; its reset lowers it and never raises it.
 const PROBE_CLAMP: usize = 0x06B4_DC88;
+/// What the title starts the clamp at.
+const PROBE_CLAMP_START: i32 = 32;
 const TILE_BUF_A: usize = 0x0876_E640;
 const TILE_VIEW_A: usize = 0x0876_E660;
 const TILE_BUF_B: usize = 0x0876_E680;
@@ -90,7 +96,35 @@ struct Tune {
     ls: [f32; 3],
 }
 
-/// 2.0 default: 2-pass reflection denoiser, 1.5x trace distance, faster GI response.
+/// The title's own memory of the bounced light: how much of the last frame it keeps (screen, weight, cache).
+const STOCK_GI: (f32, f32, [f32; 3]) = (0.995, 8.0, [0.995, 0.95, 0.95]);
+/// LMB's shorter one for [`CRISP`] and [`RAW`]: it answers faster, and boils on leaves and in the shade. Beer went back
+/// to the title's in 0.15.5.
+const SHORT_GI: (f32, f32, [f32; 3]) = (0.94, 5.0, [0.94, 0.90, 0.90]);
+
+/// `LARP_GI_HISTORY`: `short` is [`SHORT_GI`], as before step 60; a number between the two (`0.94` .. `0.995`, how much of the last frame
+/// is kept) what lies as far between them; anything else the title's own. A long memory leaves trails behind what moves, a short one boils.
+fn gi_history() -> (f32, f32, [f32; 3]) {
+    static ASKED: OnceLock<(f32, f32, [f32; 3])> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let of = history(std::env::var("LARP_GI_HISTORY").ok().as_deref());
+        tracing::info!(kept = of.0, "RT Ultra: the memory of the bounced light under crisp and raw (LARP_GI_HISTORY: short, a number, or the title's)");
+        of
+    })
+}
+
+fn history(value: Option<&str>) -> (f32, f32, [f32; 3]) {
+    let Some(value) = value.map(str::trim) else { return STOCK_GI };
+    if value.eq_ignore_ascii_case("short") {
+        return SHORT_GI;
+    }
+    let Some(kept) = value.parse::<f32>().ok().filter(|n| n.is_finite()) else { return STOCK_GI };
+    let part = ((kept - SHORT_GI.0) / (STOCK_GI.0 - SHORT_GI.0)).clamp(0.0, 1.0);
+    let between = |short: f32, stock: f32| short + (stock - short) * part;
+    (between(SHORT_GI.0, STOCK_GI.0), between(SHORT_GI.1, STOCK_GI.1), std::array::from_fn(|i| between(SHORT_GI.2[i], STOCK_GI.2[i])))
+}
+
+/// 2.0 default: 2-pass reflection denoiser, 1.5x trace distance, the bounced light's memory by [`gi_history`].
 const CRISP: Tune = Tune {
     denoise: true,
     spatial: 2,
@@ -99,9 +133,9 @@ const CRISP: Tune = Tune {
     min_blend: 0.15,
     min_alpha_scale: 2.0,
     trace_scale: 1.5,
-    screen_hyst: 0.94,
-    screen_weight: 5.0,
-    hyst: [0.94, 0.90, 0.90],
+    screen_hyst: STOCK_GI.0,
+    screen_weight: STOCK_GI.1,
+    hyst: STOCK_GI.2,
     iters: 1,
     batch: 12,
     ls: STOCK_LS,
@@ -133,9 +167,9 @@ const RAW: Tune = Tune {
     min_blend: 0.30,
     min_alpha_scale: 4.0,
     trace_scale: 1.5,
-    screen_hyst: 0.94,
-    screen_weight: 5.0,
-    hyst: [0.94, 0.90, 0.90],
+    screen_hyst: STOCK_GI.0,
+    screen_weight: STOCK_GI.1,
+    hyst: STOCK_GI.2,
     iters: 1,
     batch: 12,
     ls: STOCK_LS,
@@ -376,6 +410,9 @@ unsafe fn guard_q3(base: usize) -> u32 {
 }
 
 unsafe fn sync_upscale(base: usize) {
+    // Some lighting lists pass 65,535 groups only on the full grid: at the highest light level, and at every level
+    // while raw reflections run the lower ones on it.
+    larp_gpu::rrhit::set_top_light(crate::rrtitle::armed() || unsafe { read::<i32>(base, GI_TIER) } >= 3);
     if crate::rrtitle::armed() {
         larp_gpu::rrhit::set_full_res_reflections(true);
         return;
@@ -489,6 +526,17 @@ unsafe fn apply_q3_probe_atlas(q3_row: *mut u8, atlas_32: bool) {
     }
 }
 
+/// The screen probes' clamp before a reset: the spacing of the tier the reset is for, `own` below
+/// Ultra and `ultra` at it or while the tier is unknown. Ultra's denser spacing left there would
+/// hold at High until a restart, with High's other probe values: noise, at Ultra's cost (from
+/// Fidelity).
+fn probe_clamp_for(own: Option<i32>, ultra: i32) -> i32 {
+    match own {
+        Some(spacing) if spacing > 0 => spacing.clamp(8, PROBE_CLAMP_START),
+        _ => ultra.max(8),
+    }
+}
+
 unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
     let (spacing, mult, scale) = q3_probes();
     let (cap, passes) = if denoise_active_now() { (2, 2) } else { (1, 0) };
@@ -501,7 +549,9 @@ unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
         write(base, Q3_CAPS[2], passes);
         apply_q3_probe_atlas((base + Q3) as *mut u8, probe_atlas_32_enabled());
         if reset_clamp {
-            write(base, PROBE_CLAMP, spacing.max(8));
+            let tier = crate::settings::gi_level().filter(|&t| t < 3);
+            let own = tier.map(|t| read::<i32>(base, ROWS + t * ROW));
+            write(base, PROBE_CLAMP, probe_clamp_for(own, spacing));
         }
     }
 }
@@ -743,7 +793,10 @@ unsafe fn tune_reflections(base: usize, t: Tune, spatial: impl FnOnce(i32)) {
     }
 }
 
-unsafe fn tune_gi(base: usize, t: Tune) {
+unsafe fn tune_gi(base: usize, mut t: Tune) {
+    if t == CRISP || t == RAW {
+        (t.screen_hyst, t.screen_weight, t.hyst) = gi_history();
+    }
     unsafe {
         write(base, GI_SCREEN_HYST, t.screen_hyst);
         write(base, GI_SCREEN_WEIGHT, t.screen_weight);
@@ -908,7 +961,15 @@ mod tests {
         assert!(!RAW.denoise && RAW.spatial == 0);
         assert_eq!(CRISP.spatial, 2);
         assert_eq!(CRISP.trace_scale, 1.5);
-        assert_eq!(CRISP.screen_hyst, 0.94);
+        for t in [CRISP, RAW] {
+            assert_eq!((t.screen_hyst, t.screen_weight, t.hyst), STOCK_GI);
+        }
+        assert_eq!((RR_LIGHT.screen_hyst, RR_LIGHT.screen_weight, RR_LIGHT.hyst), STOCK_GI);
+        assert_eq!([None, Some(""), Some("title"), Some(" Short ")].map(history), [STOCK_GI, STOCK_GI, STOCK_GI, SHORT_GI]);
+        // In between: a number says how much of the last frame is kept, and the rest goes with it.
+        let (kept, weight, rest) = history(Some(" 0.98 "));
+        assert!((kept - 0.98).abs() < 1e-5 && (weight - 7.18).abs() < 0.01 && rest.iter().zip(SHORT_GI.2).zip(STOCK_GI.2).all(|((n, short), stock)| (short..=stock).contains(n)));
+        assert_eq!((history(Some("0.5")), history(Some("2")), history(Some("nan"))), (SHORT_GI, STOCK_GI, STOCK_GI));
     }
 
     #[test]
@@ -1009,6 +1070,21 @@ mod tests {
         assert_eq!(unsafe { read::<[f32; 4]>(base, Q3_ROUGH[0]) }, SAFE_ROUGH);
         assert_eq!(unsafe { read::<[f32; 4]>(base, LIVE_REMAP[0]) }, SAFE_REMAP);
         assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 0);
+    }
+
+    #[test]
+    fn a_tier_below_ultra_takes_its_own_probe_spacing_back() {
+        assert_eq!(probe_clamp_for(None, 8), 8);
+        assert_eq!(probe_clamp_for(None, 16), 16);
+        assert_eq!(probe_clamp_for(None, 32), 32);
+        for ultra in [8, 16, 32] {
+            assert_eq!(probe_clamp_for(Some(32), ultra), 32);
+            assert_eq!(probe_clamp_for(Some(16), ultra), 16);
+            assert_eq!(probe_clamp_for(Some(64), ultra), 32, "never past the title's start");
+            assert_eq!(probe_clamp_for(Some(0), ultra), ultra, "a row that holds no spacing");
+        }
+        assert_eq!(ROWS + 2 * ROW, Q2);
+        assert_eq!(ROWS + 3 * ROW, Q3);
     }
 
     #[test]

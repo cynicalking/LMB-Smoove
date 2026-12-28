@@ -254,6 +254,7 @@ struct Functions {
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     reflex_sleep: Option<abi::SlReflexSleep>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -1092,6 +1093,7 @@ pub(crate) fn device_made(device: &ID3D12Device) {
         dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
@@ -1230,12 +1232,47 @@ pub(crate) fn reflex_options(set: abi::SlReflexSetOptions, mode: u32, interval_u
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
         frame_limit_us: interval_us,
-        use_markers_to_optimize: false,
+        use_markers_to_optimize: USE_MARKERS.load(std::sync::atomic::Ordering::Relaxed),
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: filled options.
     unsafe { set(&options) }
+}
+
+/// [`abi::ReflexOptions::use_markers_to_optimize`], off as NVIDIA advises (`LARP_REFLEX_WAIT=markers`).
+static USE_MARKERS: AtomicBool = AtomicBool::new(false);
+
+/// Sets it for the next options given; whether it changed.
+pub(crate) fn use_markers(on: bool) -> bool {
+    USE_MARKERS.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
+/// `slReflexGetState`: the driver's times of the last frames, in no order and with unfinished ones among
+/// them. The SL result, -1 without the function.
+pub(crate) fn reflex_reports(out: &mut Vec<crate::reflexwait::Times>) -> i32 {
+    thread_local! {
+        static STATE: std::cell::RefCell<Option<Box<abi::ReflexState>>> = const { std::cell::RefCell::new(None) };
+    }
+    out.clear();
+    let Some(get) = FUNCTIONS.get().and_then(|f| f.reflex_get_state) else { return -1 };
+    STATE.with_borrow_mut(|state| {
+        let state = state.get_or_insert_with(Box::default);
+        // SAFETY: a structure of the version it names, which lives through the call.
+        let code = unsafe { get(&raw mut **state) };
+        if code == abi::RESULT_OK && state.latency_report_available {
+            out.extend(state.frame_report.iter().map(|r| crate::reflexwait::Times {
+                frame: r.frame_id,
+                sim: r.sim_start_time as i64,
+                submit: r.render_submit_start_time as i64,
+                start: r.gpu_render_start_time as i64,
+                end: r.gpu_render_end_time as i64,
+                busy: i64::from(r.gpu_active_render_time_us),
+                period: i64::from(r.gpu_frame_time_us),
+            }));
+        }
+        code
+    })
 }
 
 /// `slReflexSleep` for frame `frame`.
@@ -3164,6 +3201,7 @@ pub(crate) mod tests {
             dlssg_get_state: Some(three_generated_at_most),
             reflex_set_options: None,
             reflex_sleep: None,
+            reflex_get_state: None,
             pcl_set_marker: None,
         };
         crate::pacing::arm(crate::pacing::ARMED_ANY);
@@ -3218,6 +3256,7 @@ pub(crate) mod tests {
             dlssg_get_state: Some(three_generated_at_most),
             reflex_set_options: None,
             reflex_sleep: None,
+            reflex_get_state: None,
             pcl_set_marker: None,
         }
     }
@@ -3541,6 +3580,7 @@ pub(crate) mod tests {
             dlssg_get_state: Some(three_generated_at_most),
             reflex_set_options: None,
             reflex_sleep: None,
+            reflex_get_state: None,
             pcl_set_marker: None,
         };
         CAPTURED_OPTS.with_borrow_mut(Vec::clear);
@@ -3603,6 +3643,7 @@ pub(crate) mod tests {
             dlssg_get_state: Some(three_generated_at_most),
             reflex_set_options: None,
             reflex_sleep: None,
+            reflex_get_state: None,
             pcl_set_marker: None,
         };
         let _rearm = SL_REARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());

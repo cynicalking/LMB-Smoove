@@ -1,5 +1,5 @@
 //! Verification that all nine local shadow-atlas shaders stay layout-consistent on
-//! `value << 2 | class` (two via `by_hash/code.rs`, seven via the `shadow_atlas` IR rule).
+//! `value << 2 | class`, the value linear (two via `by_hash/code.rs`, seven via the `shadow_atlas` IR rule).
 
 use std::path::Path;
 
@@ -45,6 +45,8 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x342a_9848_c7dc_1377")),
         [
+            "v_mov_b32 v9, v9",
+            "v_mov_b32 v6, v7",
             "s_and_b32 s39, s80, exec_lo",
             "s_mov_b32 s36, exec_lo",
             "v_fma_f32 v9, lit(0x427c0000), v9, 0.5",
@@ -64,6 +66,7 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x40c3_10aa_bce1_82f4")),
         [
+            "v_mov_b32 v5, v5",
             "s_mov_b64 s[36:37], exec",
             "v_fma_f32 v5, lit(0x427c0000), v5, 0.5",
             "v_cvt_u32_f32 v5, v5",
@@ -71,6 +74,40 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
             "s_mov_b64 exec, s[36:37]",
         ]
     );
+}
+
+/// `round(63 v) << 2`: the byte is `v` to the lighting, which reads `byte / 255`.
+#[test]
+fn the_byte_shows_the_visibility_itself() {
+    for i in 0..=1000 {
+        let v = i as f32 / 1000.0;
+        let byte = ((63.0f32.mul_add(v, 0.5)) as u32) << 2;
+        assert!((byte as f32 / 255.0 - v).abs() <= 5.0 / 255.0, "{v}: {byte}");
+        assert!(((byte >> 2) as f32 / 63.0 - v).abs() <= 0.5 / 63.0 + 1e-6, "{v}: {byte}");
+    }
+}
+
+#[test]
+fn the_denoisers_store_the_mean_of_nine_and_the_half_tile_one_reads_its_own_half() {
+    let mean = ["v_add_f32 v5, v11, v0", "v_mul_f32 v5, lit(0x3de38e39), v5"];
+    for (fnv, own) in [("0xb4e6_f7a4_f66f_a67a", false), ("0xc068_29c0_7137_5be2", true)] {
+        let words = rule_words(fnv);
+        assert_eq!(words[0], 0xBF82_0015, "{fnv}: to the stretch");
+        assert_eq!(text(&words[1..4]), mean, "{fnv}");
+        assert_eq!(words[4], 0xBF82_FFE7, "{fnv}: back");
+        let rest = text(&words[5..]);
+        if own {
+            let clamps =
+                ["v_and_b32 v9, 4, v0", "v_max_i32 v7, v9, v7", "v_or_b32 v11, 3, v0", "v_min_i32 v8, v11, v8"];
+            assert_eq!(rest, clamps, "{fnv}");
+        } else {
+            assert!(rest.is_empty(), "{fnv}");
+        }
+    }
+    for x in 0i32..8 {
+        let (low, high) = ((x & 4).max(x - 2), (x | 3).min(x + 2));
+        assert!(low >> 2 == x >> 2 && high >> 2 == x >> 2, "{x}: {low} {high}");
+    }
 }
 
 #[test]

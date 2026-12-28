@@ -1,38 +1,78 @@
-# larp-more-better v0.8.1
+# LMB Smoove
 
-General-purpose Windows x64 compatibility and translation runtime for Xbox Series (GDK) titles.
+An unofficial build of [larp-more-better (LMB)](https://github.com/larp-more-better/larp-more-better) 0.8.1, the layer that runs Xbox Series (GDK) titles on a Windows PC. It fixes flicker, blinking lamps and blurry textures, sharpens ray-traced shadows, and comes with a launcher that explains every setting.
 
-[Download for Windows x64](https://github.com/larp-more-better/larp-more-better/releases/download/v0.8.1/LarpMoreBetter-0.8.1.zip) | [Release notes](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.8.1) | [GitHub mirror](https://github.com/larp-more-better/larp-more-better/releases/tag/v0.8.1) | [GPL-3.0 corresponding source](https://git.gtahub.st/larp-more-better/larp-more-better/archive/v0.8.1.zip) | [Credits and build lineage](CREDITS.md)
+![The LMB Smoove launcher](docs/launcher.png)
 
-> **No proprietary title files or copyrighted game assets are included.** You must supply your own legally owned Xbox Series (GDK) title directory.
+> **No game files are included.** You need your own legally obtained Xbox Series copy of the game. This project has nothing to do with the makers of any game, with Microsoft or with the LMB team. Please report problems with this build here, not to them.
 
-## First install
+## Download
 
-Extract `LarpMoreBetter-0.8.1.zip` into a fresh folder and open `larp-launcher.exe`. Select your title directory (containing `MicrosoftGame.config` or the title executable), choose a hardware preset and click **Play**. Press **F10** in-game to open settings. The launcher and the F10 menu share `lmb.toml`.
+Get `LMB-Smoove-<version>.zip` from [Releases](../../releases/latest).
 
-The single ZIP includes the launcher at the top level, both engine builds in `bin/` and a quick-start guide in `README.txt`. The launcher selects `bin/larp-znver5.exe` on AMD Zen 5 and `bin/larp.exe` on other supported x86-64-v3 CPUs.
+1. Unpack it into a new folder. Do not copy it over another LMB.
+2. Start `larp-launcher.exe` and choose the folder of your game.
+3. Pick a preset and press **Play**. The first start takes longer, because the shaders are built once.
 
-On NVIDIA GPUs, accept the one-time Windows administrator prompt to set the game's driver shader cache to 2048 MiB. If you decline, you can retry from the launcher.
+In the game, **F10** opens the settings and **F9** the frame rate display. Coming from another LMB: **Tools > Import Saves & Settings**, or copy your old `data` folder.
 
-## Upgrading
+The launcher looks for new versions here, and checks each download before it installs it.
 
-- **From v0.8.0:** Extract `LarpMoreBetter-0.8.1-dropin-from-0.8.0.zip` into your existing v0.8.0 folder (the one that holds `larp-launcher.exe`) and overwrite when asked. v0.8.1 keeps the v0.8.0 shader cache, so there is no full shader rebuild; only a short one-time driver pipeline refresh for depth-biased shadows.
-- **From v0.7.x or v0.6.x:** Extract v0.8.1 into a fresh folder. Open `larp-launcher.exe` and choose **Tools > Import Saves & Settings**, or copy your old `data/` folder into the new install. Shaders rebuild once on first launch. You can remove the old shader cache from **Tools** after checking your saves and settings.
+## What is different from LMB 0.8.1
 
-## What's new in v0.8.1
+- **Shadows:** smooth edges on ray-traced sun and lamp shadows, hair that casts shadows, fence shadows that no longer flicker, and many lamps that used to shine through walls and cars.
+- **Reflections and bounced light:** rough surfaces no longer reflect like polished ones, and Ray Reconstruction loses its picture less often.
+- **World:** near buildings and roads load their sharp textures from 300 m on. Full trees reach two and a half times as far.
+- **HDR:** Musa Haji's RenoDX mod is built in, with all its sliders and RenoDX's film grain.
+- **Sound:** real 3D sound with DTS Headphone:X, Dolby Atmos or Windows Sonic.
+- **Speed and stability:** no more drops to single-digit frames in crowded places, and several crashes fixed.
+- **Launcher:** what each setting does, what it costs, and a warning only where a wrong value does harm.
 
-- **Beer RR (Raw Reflections) fixed and on in the PS5 Pro and High End PC presets (with DLSS Ray Reconstruction).** No more solid-black chrome and mirrors, water and glass reflection guides are back, and GPU memory sharing stays off on 16 GB cards while raw reflections run.
-- **Sharp signs, props and textures.** Streamed textures recover their full detail (port of Vodka `#4020`), 12 GB+ cards drop fewer mips under memory pressure, and the PS5 Pro preset uses High texture streaming with Ultra character and prop textures.
-- **Headlight shadow ripples fixed.** Ported Beer's `D16_S8` depth-bias scaling (`LARP_D16_BIAS=0` turns it off).
-- **Frame Generation.** MVFG is back as a backend, RTX 40-series cards unlock `3x` to `6x`, RTX 20/30-series cards get a one-click verified **Download MFG-Unlocker 1.7.3** (plus local `.dll`/`.zip` picker) in `larp-launcher.exe`, and the new **FG Camera Mode** keeps **Projection (Default)** as default.
-- **Xbox controller rumble fixed.** DualSense PS5 haptics now turn on only when a Sony controller is connected.
-- **Settings and HUD.** Presets keep your manual video memory budget, the Low Spec 8 GB preset renders the UI at full resolution, sharpening defaults to **CAS**, the v0.6.3 frosted-glass HUD is back as **FPS Monitor Style > Classic (v0.6.3)**, and all 27 advanced F10 settings are back (press **M** / **Y**).
-- **Launcher v0.8.1.** Large Pages setup runs from `larp-launcher.exe` itself (no separate script), safer shader cache carry-over, DLC reconciliation, stricter NVIDIA shader cache detection, a one-click pagefile fix and full PS5 Pro preset parity.
+[CHANGELOG.md](CHANGELOG.md) has every change, and says which ones were seen in the game and which were only tested.
 
-## Integrity and credits
+## Presets
 
-`larp-frontier` is the base repository for `larp-more-better` and was built by [CuddlyBlanket](https://git.gtahub.st/cuddlyblanket/larp-frontier) under GPL-3.0-or-later. Additional v0.8.0 and v0.8.1 credits include **skodar** (NVIDIA Streamline Frame Generation), **Beer** (varied weather & raw reflection RR), **Vodka** (shader optimizations, fixes, KBM preset), **dualsense-ps5-compatibility / DualSense PS5 Parity / SAxense**, **RenoDX (`clshortfuse`)**, and community contributors (`alfredhermesthethird`, `EmanuelErnesto`, `plt-ops`, `Feroz`, `@Phantom`, `moistman7`, `clank`, `reium`, `dabiin`, `pawl`, `zecadinha`).
+| Preset | For |
+|---|---|
+| **It's Over (High End PC)** | The strongest cards. Everything on; made on an RTX 5090 at 4K |
+| **PS5 Pro** | The console's own settings, with all its ray-traced shadows at the console's ray counts |
+| **PS5 Pro Lite (No RT Shadows)** | The same with large, repaired shadow maps instead of ray-traced shadows |
+| **Series X, Series S, Low-Spec 8GB** | Weaker cards |
 
-The archive includes `bin/BUILD.txt` and `bin/SHA256SUMS.txt` for build identity and file verification. See [LICENSE](LICENSE), [CREDITS.md](CREDITS.md) and [THIRD-PARTY.txt](packaging/frontier-launcher/THIRD-PARTY.txt).
+The PS5 Pro values come from a datamine that has not been officially confirmed.
 
-Full engine source is at the repository root (`Cargo.toml`, `crates/`, `apps/`) and the Desktop Launcher source is in [launcher/](launcher/).
+## Requirements
+
+- Windows 10 or 11, 64-bit, and a processor with AVX2 (`larp.exe`). On AMD Zen 5 the launcher uses `larp-znver5.exe`.
+- A Direct3D 12 card with ray tracing. **Built and played on one PC only, with an RTX 5090.** Other cards should work as they do with LMB, but nobody has tried this build on them yet.
+- NVIDIA driver 621.01 or newer.
+
+## Intel XeFG instead of DLSS frame generation (optional)
+
+For RTX 40 and 50 cards. In our tests Intel's XeFG made the better frames, so there is a second download, `XeFG-for-LMB-Smoove-<version>.zip`. Unpack it over the LMB Smoove folder and leave the frame generation backend in the launcher on **Auto**. The launcher then shows "Intel XeFG".
+
+It contains [OptiScaler](https://github.com/optiscaler/OptiScaler) and [dlssg-to-xefg by Valarck](https://github.com/Valarck82/xefg-FakeMichau-tuned-by-Valarck), after [FakeMichau's](https://github.com/FakeMichau/dlssg-to-xefg). Newer versions are on their pages.
+
+Back to DLSS: set `FGNvngxReplacement=None` in `bin\OptiScaler.ini`, or delete `bin\dxgi.dll`.
+
+## Build it yourself
+
+You need Rust (the version in `rust-toolchain.toml` installs itself), Visual Studio's C++ build tools, and [DXC](https://github.com/microsoft/DirectXShaderCompiler/releases) 1.8 or newer.
+
+```powershell
+$env:DXC_RENODX = "C:\path\to\dxc.exe"
+$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3"      # or znver5
+cargo build --profile release-znver5 --locked --target x86_64-pc-windows-msvc -p larp
+
+Remove-Item Env:RUSTFLAGS
+cd launcher
+cargo build --release --locked -p larp-launcher
+```
+
+The replaced shaders appear in `target\shader-replace` and belong in `bin\shader-replace`. `docs` is LMB's own documentation.
+
+## Credits and licence
+
+This build stands on other people's work: the larp-more-better team and CuddlyBlanket's larp-frontier, Musa Haji and ShortFuse (RenoDX), Fidelity and 808squigg's Fidelity on Hustler, Beer, Suspect, crsN, PengVIn, Kelvaroq and many more; OptiScaler, FakeMichau and Valarck for XeFG. [CREDITS.md](CREDITS.md) says what came from whom.
+
+GPL-3.0-or-later, as LMB itself: see [LICENSE](LICENSE). Parts under other licences are named in [THIRD-PARTY.txt](packaging/THIRD-PARTY.txt).

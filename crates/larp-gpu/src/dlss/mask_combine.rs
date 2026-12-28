@@ -729,7 +729,7 @@ pub(super) fn record_rr(
         color_out: color_target.as_ref().map(|(t, fmt)| (t, *fmt)),
         continuous_rr: true,
         responsivity: mask_target.as_ref().is_some_and(|(_, _, resp)| *resp),
-        use_firefly: mask_target.is_some(),
+        use_firefly: mask_target.is_some() && bright_rule_now(),
         render,
     };
     // SAFETY: `list` is open; `color`, `reactive`, `transparency` are already in `NON_PIXEL_SHADER_RESOURCE`.
@@ -750,6 +750,53 @@ pub(super) fn record_rr(
         raw
     });
     RrPrep { mask, color }
+}
+
+/// Whether a lone bright pixel (a lamp, a glint, a spark) is marked to be taken mostly from this frame, so that it is
+/// hardly averaged over time. `without`: what `LARP_DLSS_RR_NO_FIREFLY` asks for; unset it goes by `raw`.
+///
+/// With raw reflections the picture holds single rays. At night one of them in many meets a lamp, and that is a lone
+/// bright pixel too, another one in every frame: marked, it goes past the denoiser and the reflection sparkles. The
+/// title's own reflections are smoothed before, there the term sees real lamps only. (Beer 0.15.4's,
+/// GPL-3.0-or-later.)
+fn bright_rule(without: Option<bool>, raw: bool) -> bool {
+    !without.unwrap_or(raw)
+}
+
+/// `LARP_DLSS_RR_NO_FIREFLY`: `1` leaves the term out, `0` keeps it, unset as [`bright_rule`] says.
+fn parse_without(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => Some(true),
+    }
+}
+
+/// [`bright_rule`] for the evaluation being recorded; the log says it at the first one and at every change.
+fn bright_rule_now() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    let without = *ASKED.get_or_init(|| parse_without(std::env::var("LARP_DLSS_RR_NO_FIREFLY").ok().as_deref()));
+    let raw = crate::rrraw::replaces_hit();
+    let on = bright_rule(without, raw);
+    if SAID.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+        tracing::info!(
+            on,
+            raw_reflections = raw,
+            "DLSS Ray Reconstruction: lone bright pixels taken mostly from the newest frame (LARP_DLSS_RR_NO_FIREFLY)"
+        );
+    }
+    on
+}
+
+#[cfg(test)]
+#[test]
+fn lone_bright_pixels_go_past_the_denoiser_only_without_raw_reflections() {
+    assert!(bright_rule(None, false) && !bright_rule(None, true));
+    for raw in [false, true] {
+        assert!(bright_rule(Some(false), raw) && !bright_rule(Some(true), raw));
+    }
+    assert_eq!([None, Some(""), Some(" 0 "), Some("off"), Some("1")].map(parse_without), [None, None, Some(false), Some(false), Some(true)]);
 }
 
 /// Rust mirror of the spatial-contrast-gated HDR firefly mask curve for unit verification.

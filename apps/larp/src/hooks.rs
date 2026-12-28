@@ -5,7 +5,12 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+mod cull_area;
+mod phone_exposure;
 mod tupdate_hle;
+
+pub use cull_area::cull_area;
+pub use phone_exposure::phone_exposure;
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -4242,19 +4247,51 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+///
+/// Behind an upscaler the distances are ours as well ([`finer`]): the title chooses as if a surface were read as finely as the
+/// picture shows it, and the upscaler has it read finer than that, 1.5 levels at Quality. What was loaded was coarser than what
+/// was asked for, from some way off up to all of the four levels: a tower at 150 to 200 m stood there with the coarsest, and with
+/// one or two finer ones while the view was zoomed in.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * scale * finer();
     // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
+    let band = if n == 0 {
+        3
     } else {
         // SAFETY: the title's `n` thresholds, as the function it replaces
         // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        band_of(x, unsafe { std::slice::from_raw_parts(thresholds, n as usize) })
     };
-    let band = 3u32.saturating_sub(i as u32);
     band.saturating_sub(larp_hle::cardmem::band_drop(band))
+}
+
+/// The title's band for the squared distance `x`: 3 less one for each threshold that is not beyond it.
+fn band_of(x: f32, thresholds: &[f32]) -> u32 {
+    3u32.saturating_sub(thresholds.iter().position(|&t| t > x).unwrap_or(thresholds.len()) as u32)
+}
+
+/// How many times as far each texture level reaches by `LARP_TEXTURES_FINER` (`1` .. `4`); 1: as the title has it.
+fn finer_asked(value: Option<&str>) -> f32 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => 1.0,
+        Some(v) => v.parse().ok().filter(|n: &f32| n.is_finite() && *n > 0.0).unwrap_or(2.5).clamp(1.0, 4.0),
+        None => 2.5,
+    }
+}
+
+/// What a squared distance is multiplied by for that, and 1 while there is no upscaler or the card's memory runs short
+/// (`larp_gpu::cardmem::outputdetail`).
+fn finer() -> f32 {
+    static ASKED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let times = *ASKED.get_or_init(|| {
+        let times = finer_asked(std::env::var("LARP_TEXTURES_FINER").ok().as_deref());
+        tracing::info!(times, "textures: behind an upscaler each level reaches this many times as far (LARP_TEXTURES_FINER)");
+        times
+    });
+    if times <= 1.0 || larp_gpu::dlss::upscaler_mode() == larp_gpu::dlss::OWN || larp_gpu::cardmem::outputdetail::giving_way() {
+        return 1.0;
+    }
+    1.0 / (times * times)
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -4577,6 +4614,44 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
         });
     if let Err(error) = started {
         tracing::warn!("settings: lod_scale thread did not start: {error}");
+    }
+}
+
+/// In the title's table of factors for distances (+0xA15E080), written as a world starts and times `lod_scale` and the zoom in
+/// every frame (+0x3E571F0): how far the real one of a pair goes, where a plain building with coarse textures of its own
+/// stands farther out. From LarpSandwich Native (`engine/model_detail.rs`, GPL-3.0-or-later).
+const REAL_HOUSES: usize = 0x0A15_E0AC;
+/// Where the frame's factors are made of it: `vmovups xmm1, xmmword ptr [title+0xA15E0AC]`.
+const REAL_HOUSES_READ: usize = 0x03E5_7551;
+
+/// How many times as far `LARP_REAL_HOUSES` asks for (`1` .. `3`); `None` leaves the title's.
+fn real_houses_asked(value: Option<&str>) -> Option<f32> {
+    let times = match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => return None,
+        Some(v) => v.parse().ok().filter(|n: &f32| n.is_finite() && *n > 0.0).unwrap_or(2.0),
+        None => 2.0f32,
+    }
+    .clamp(1.0, 3.0);
+    (times > 1.0).then_some(times)
+}
+
+/// Keeps the real buildings standing farther out before the plain ones take their place.
+pub fn real_houses(blake3_hex: &str, base: usize) {
+    let Some(times) = real_houses_asked(std::env::var("LARP_REAL_HOUSES").ok().as_deref()) else {
+        tracing::info!("settings: real buildings stand as far out as the game has them (LARP_REAL_HOUSES)");
+        return;
+    };
+    let mut read = [0xC5, 0xF8, 0x10, 0x0D, 0, 0, 0, 0];
+    read[4..].copy_from_slice(&((REAL_HOUSES - REAL_HOUSES_READ - 8) as u32).to_le_bytes());
+    let known = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()).is_some_and(|r| r.scale == REAL_HOUSES + 0x154);
+    // SAFETY: the image of the build the table is for is mapped at `base`.
+    if !known || unsafe { std::slice::from_raw_parts((base + REAL_HOUSES_READ) as *const u8, 8) } != read {
+        tracing::warn!("settings: no place known in this build for how far real buildings stand");
+        return;
+    }
+    larp_hle::settings::real_houses_at(base + REAL_HOUSES, times);
+    if !larp_hle::settings::live() {
+        tracing::warn!("settings: real buildings stand as far out as the game has them: its settings are not asked every frame");
     }
 }
 
@@ -5213,7 +5288,28 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, physical_chunks};
+    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, physical_chunks, real_houses_asked};
+    use super::{band_of, finer_asked};
+
+    #[test]
+    fn each_level_reaches_two_and_a_half_times_as_far_unless_a_number_or_off_is_asked_for() {
+        assert_eq!((finer_asked(None), finer_asked(Some("on")), finer_asked(Some(" 3 ")), finer_asked(Some("9"))), (2.5, 2.5, 3.0, 4.0));
+        assert_eq!((finer_asked(Some("0")), finer_asked(Some("off")), finer_asked(Some("0.5"))), (1.0, 1.0, 1.0));
+        // Thresholds two times apart in distance, as the title makes them: the finest to 40 m, then to 80 and 160.
+        let thresholds = [40.0f32, 80.0, 160.0].map(|d| d * d);
+        let at = |distance: f32, times: f32| band_of(distance * distance / (times * times), &thresholds);
+        assert_eq!([30.0, 60.0, 120.0, 190.0].map(|d| at(d, 1.0)), [3, 2, 1, 0]);
+        // The tower at 190 m: the coarsest before, one below the finest now; and a thing far away stays coarse.
+        assert_eq!([30.0, 60.0, 120.0, 190.0, 900.0].map(|d| at(d, 2.5)), [3, 3, 2, 2, 0]);
+        assert_eq!(band_of(f32::MAX, &[]), 3, "none: the finest, as the title has it");
+    }
+
+    #[test]
+    fn real_buildings_stand_twice_as_far_unless_a_number_or_off_is_asked_for() {
+        assert_eq!((real_houses_asked(None), real_houses_asked(Some("on"))), (Some(2.0), Some(2.0)));
+        assert_eq!((real_houses_asked(Some(" 1.5 ")), real_houses_asked(Some("9"))), (Some(1.5), Some(3.0)));
+        assert_eq!((real_houses_asked(Some("1")), real_houses_asked(Some("0")), real_houses_asked(Some("off"))), (None, None, None));
+    }
 
     #[test]
     fn the_pager_write_back_publishes_exactly_the_physical_chunks_the_title_walks() {
@@ -6802,6 +6898,8 @@ mod dyn_compaction_tests {
     }
 }
 
+mod ultra_plus;
+
 struct TitleEdit {
     rva: usize,
     old: &'static [u8],
@@ -6840,12 +6938,578 @@ pub fn ultra_plus_structures(blake3_hex: &str, base: usize) {
         tracing::info!(
             "hook: structure quality 4 gets level 3's structure pool (1,024 entries and 700 MiB for 384 and 500)"
         );
+        if !ultra_plus::wanted(std::env::var("LARP_ULTRA_PLUS_ROOM").ok().as_deref()) {
+            tracing::info!("hook: structure quality 4 stays at level 3's room (LARP_ULTRA_PLUS_ROOM=0)");
+            return;
+        }
+        // SAFETY: the image of this exact build (its hash), mapped at `base`, with the edit above; no title code
+        // runs yet.
+        match unsafe { ultra_plus::install(base) } {
+            Ok(()) => tracing::info!("hook: structure quality 4 gets twice that room (LARP_ULTRA_PLUS_ROOM=0: not)"),
+            Err(e) => tracing::warn!("hook: structure quality 4 stays at level 3's room: {e}"),
+        }
+    }
+}
+
+// Retail build CSM resolution table (.rdata) read by `ComputeDirectionalShadowRes` (+0x01CE8BB0):
+// `[low=1536, medium=1280, high=2048, ultra=4096]`. Texture size is `(res, res * 4)`.
+const CSM_RES_TABLE_RVA: usize = 0x063D_EFF8;
+const CSM_RES_TABLE_STOCK: [u8; 16] = [
+    0x00, 0x06, 0x00, 0x00, // low    = 1536
+    0x00, 0x05, 0x00, 0x00, // medium = 1280
+    0x00, 0x08, 0x00, 0x00, // high   = 2048
+    0x00, 0x10, 0x00, 0x00, // ultra  = 4096
+];
+
+// Retail build `ApplyPSSMSplits(lambda: f32)` (+0x00CC1690) and its 5 live cascade split floats.
+const CSM_PSSM_RVA: usize = 0x00CC_1690;
+const CSM_PSSM_ENTRY: [u8; 12] = [
+    0x41, 0x56, // push r14
+    0x56, // push rsi
+    0x57, // push rdi
+    0x53, // push rbx
+    0x48, 0x81, 0xEC, 0xC8, 0x01, 0x00, 0x00, // sub rsp, 0x1C8
+];
+const CSM_SPLITS_RVA: usize = 0x084D_DB40;
+
+// Retail build `ShouldUseHalfResShadows(mgr) -> bool` (+0x03282450), sole caller +0x0146E483.
+// Returning 1 flips `0x084DDA01` (`g_useHalfResShadowMap`), dropping the entire CSM shadow map
+// from full-res (`0x084DCBF0`) to half-res (`0x084DCBF8`) regardless of camera distance.
+// We MUST NOT mutate `[0x0AB7F990]` (`mgr`) or detour `0x00980830` (whose 14 callers include
+// `+0x03280B87` local-shadow cache setup and dynamic shadow draw-cull budgets that spike draws
+// by +3000..5500/frame and cause object/texture pop-in). Returning 0 solely at +0x03282450
+// keeps CSM on the full-res depth target with zero side effects on `mgr` or culling.
+const CSM_HALFRES_RVA: usize = 0x0328_2450;
+const CSM_HALFRES_ENTRY: [u8; 6] = [
+    0x56, // push rsi
+    0x57, // push rdi
+    0x48, 0x83, 0xEC, 0x58, // sub rsp, 0x58
+];
+
+// Retail build tight-bubble Cascade 0 override (`call 0x002EE0F0` at +0x0098142E inside
+// `0x00980CB0`). When `0x002EE0F0` returns true, Cascade 0's full-screen frustum sphere is
+// blended into a small character/center bubble, pushing nearby screen-edge shadows into Cascade 1.
+// Replacing the call with `xor eax, eax; nop; nop; nop` takes the title's own full-frustum path.
+const CSM_TIGHT_C0_CALL_RVA: usize = 0x0098_142E;
+const CSM_TIGHT_C0_STOCK: [u8; 5] = [0xE8, 0xBD, 0xCC, 0x96, 0xFF];
+const CSM_TIGHT_C0_NOP: [u8; 5] = [0x31, 0xC0, 0x90, 0x90, 0x90];
+
+// Retail build local-shadow (`CParaboloidShadow`) resolution table (.rdata) read by
+// `ComputeLocalShadowRes` (+0x05ED7BD0): `[low=384, medium=512, high=512, ultra=1024]`.
+// Atlas tiers at +0x00F7CE8B allocate `res*2`, `res`, `res/2`, `res/4`.
+const LOCAL_RES_TABLE_RVA: usize = 0x063D_EF88;
+const LOCAL_RES_TABLE_STOCK: [u8; 16] = [
+    0x80, 0x01, 0x00, 0x00, // low    = 384
+    0x00, 0x02, 0x00, 0x00, // medium = 512
+    0x00, 0x02, 0x00, 0x00, // high   = 512
+    0x00, 0x04, 0x00, 0x00, // ultra  = 1024
+];
+
+// Retail build `ComputeBubbleSphere(out_sphere: *mut [f32; 4], arg1: f32, arg2: f32) -> u8`
+// (+0x002EE0F0). Sole callers are `+0x0098142E` (CSM C0 bubble, NOPped by FULL_FRUSTUM) and
+// `+0x002EE0D0` -> `+0x002EE0A3` (local bubble global sphere `[0x0849BFD0]`) + `+0x0010DB97`
+// (local bubble frustum sphere `[r12]`). Scaling `out_sphere[3]` (the radius in meters, after
+// the title's `[0x084DDD60]` clamp) enlarges BOTH the shadow frustum and the shader fade sphere
+// identically while keeping the bubble centered on the player.
+// `0x0616D8C4` (`2.25f`, solely read at +0x03251C05 -> `0x0849C024`) is the keep-alive distance
+// ratio at +0x0010BF73; scaling it alongside the radius stops nearby lights from dropping out.
+const LOCAL_BUBBLE_SPHERE_RVA: usize = 0x002E_E0F0;
+const LOCAL_BUBBLE_SPHERE_ENTRY: [u8; 10] = [
+    0x56, // push rsi
+    0x57, // push rdi
+    0x53, // push rbx
+    0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, // sub rsp, 0xE0
+];
+const LOCAL_BUBBLE_RATIO_GLOBAL_RVA: usize = 0x0849_C024;
+
+// Retail build local-shadow Tier 3 -> Tier 2 demotion (`cmovne ecx, edx` at +0x01519270):
+// When a nearby light has a close-up bubble shadow map, the title explicitly demotes its
+// main atlas slot from Tier 3 (res*2) down to Tier 2 (res), creating a sharp drop in shadow
+// resolution right at the bubble boundary. NOPing only this 3-byte `cmovne` keeps the light
+// at Tier 3 outside the bubble without touching `g_localShadowBubbleEnabled`, `0x0849BFD0`,
+// or the local light budget.
+const LOCAL_NO_DEMOTE_RVA: usize = 0x0151_9270;
+const LOCAL_NO_DEMOTE_STOCK: [u8; 3] = [0x0F, 0x45, 0xCA]; // cmovne ecx, edx
+const LOCAL_NO_DEMOTE_NOP: [u8; 3] = [0x90, 0x90, 0x90];
+
+// Retail build `ComputeLocalShadowTier(reserved: u32, score: f32, flags: u32, force: u8) -> u8`
+// (+0x00117AB0). Compares screen-space proximity `score` (`xmm1`) against 0.75 (Tier 3) and
+// 0.25 (Tier 2) while strictly obeying the stock per-tier slot caps (`0x084A59FE/FC/FA`).
+// Scaling `score` keeps nearby lights in higher tiers farther away without adding light slots.
+const LOCAL_TIER_RVA: usize = 0x0011_7AB0;
+const LOCAL_TIER_ENTRY: [u8; 10] = [
+    0x41, 0x56, // push r14
+    0x56, // push rsi
+    0x57, // push rdi
+    0x55, // push rbp
+    0x53, // push rbx
+    0x48, 0x83, 0xEC, 0x30, // sub rsp, 0x30
+];
+
+static CSM_BASE: AtomicUsize = AtomicUsize::new(0);
+static CSM_PSSM_ORIG: AtomicUsize = AtomicUsize::new(0);
+static CSM_LAST_STOCK_LAMBDA: AtomicU32 = AtomicU32::new(u32::MAX);
+static CSM_LAST_ACTIVE_LAMBDA: AtomicU32 = AtomicU32::new(u32::MAX);
+static CSM_LAST_C0_HALF_M: AtomicU32 = AtomicU32::new(u32::MAX);
+static CSM_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+static CSM_HALFRES_ORIG: AtomicUsize = AtomicUsize::new(0);
+static CSM_HALFRES_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static LOCAL_TIER_ORIG: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_TIER_BOOST_BITS: AtomicU32 = AtomicU32::new(0);
+static LOCAL_TIER_BOOSTED: AtomicU64 = AtomicU64::new(0);
+static LOCAL_BUBBLE_SPHERE_ORIG: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_BUBBLE_LAST_SCALE_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The high level's shadow map when `LARP_CSM_RES` is unset: 3072 x 12288.
+const CSM_RES_DEFAULT: u32 = 3072;
+/// The split weight when `LARP_CSM_LAMBDA` is unset: the first cascade reaches 10 to 11.5 m.
+const CSM_LAMBDA_DEFAULT: f32 = 0.78;
+
+/// A CSM switch: on unless it is set to an off value.
+fn parse_csm_bool(value: Option<&str>) -> bool {
+    !value
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no" | "stock"))
+}
+
+extern "system" fn csm_no_halfres_detour(mgr: *const c_void) -> u8 {
+    type Original = extern "system" fn(*const c_void) -> u8;
+    // SAFETY: `csm_tuning` stored the trampoline with this exact Win64 ABI (`rcx -> al`).
+    let original: Original = unsafe { std::mem::transmute(CSM_HALFRES_ORIG.load(Ordering::Acquire)) };
+    let stock = original(mgr);
+    if stock != 0 {
+        let count = CSM_HALFRES_BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || count == 60 || count.is_multiple_of(600) {
+            tracing::info!(
+                blocked_frames = count,
+                "hook: blocked dynamic half-res CSM shadow fallback (forced full-res; 0x03282450 only)"
+            );
+        }
+    }
+    0
+}
+
+fn parse_csm_res(value: Option<&str>) -> Option<u32> {
+    let trimmed = value.unwrap_or_default().trim();
+    if trimmed.is_empty() {
+        return Some(CSM_RES_DEFAULT);
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "stock" | "false") {
+        return None;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(res) if (1024..=4096).contains(&res) && res.is_multiple_of(256) => Some(res),
+        _ => {
+            tracing::warn!(
+                "LARP_CSM_RES={trimmed}: expected off or a multiple of 256 in 1024..=4096 (e.g. 2560); using {CSM_RES_DEFAULT}"
+            );
+            Some(CSM_RES_DEFAULT)
+        }
+    }
+}
+
+/// The lamps' shadow map settings while their switches are unset and the lamps' shadows are drawn from maps
+/// (`drawn`), the ones lmb-sun-shadow-fix chose.
+const LOCAL_RES_DEFAULT: u32 = 1024;
+const LOCAL_BUBBLE_SCALE_DEFAULT: f32 = 2.5;
+const LOCAL_TIER_BOOST_DEFAULT: f32 = 2.5;
+
+fn parse_local_shadow_res(value: Option<&str>, drawn: bool) -> Option<u32> {
+    let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return drawn.then_some(LOCAL_RES_DEFAULT);
+    };
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "stock" | "false") {
+        return None;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(res) if (256..=1024).contains(&res) && res.is_multiple_of(128) => Some(res),
+        _ => {
+            tracing::warn!(
+                "LARP_LOCAL_RES={trimmed}: expected a multiple of 128 in 256..=1024 (e.g. 512, 768, or 1024); keeping stock"
+            );
+            None
+        }
+    }
+}
+
+fn parse_local_bubble_scale(value: Option<&str>, drawn: bool) -> Option<f32> {
+    let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return drawn.then_some(LOCAL_BUBBLE_SCALE_DEFAULT);
+    };
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "stock" | "false") {
+        return None;
+    }
+    match trimmed.parse::<f32>() {
+        Ok(scale) if scale.is_finite() && (1.0..=6.0).contains(&scale) => Some(scale),
+        _ => {
+            tracing::warn!(
+                "LARP_LOCAL_BUBBLE_SCALE={trimmed}: expected a float in 1.0..=6.0 (e.g. 2.5); keeping stock"
+            );
+            None
+        }
+    }
+}
+
+extern "system" fn local_bubble_sphere_detour(out_sphere: *mut [f32; 4], arg1: f32, arg2: f32) -> u8 {
+    type Original = extern "system" fn(*mut [f32; 4], f32, f32) -> u8;
+    // SAFETY: `csm_tuning` stored the trampoline with this exact Win64 ABI (`rcx, xmm1, xmm2 -> al`).
+    let original: Original = unsafe { std::mem::transmute(LOCAL_BUBBLE_SPHERE_ORIG.load(Ordering::Acquire)) };
+    let ok = original(out_sphere, arg1, arg2);
+    if ok != 0 && !out_sphere.is_null() {
+        let scale = larp_hle::settings::local_bubble_scale();
+        let effective = if scale > 1.0 { scale } else { 1.0 };
+        let prev_bits = LOCAL_BUBBLE_LAST_SCALE_BITS.swap(effective.to_bits(), Ordering::Relaxed);
+        let base = CSM_BASE.load(Ordering::Acquire);
+        if prev_bits != effective.to_bits() && base != 0 {
+            let ratio = 2.25f32 * effective;
+            // SAFETY: `0x0849C024` is the title's writable `.bss` keep-alive ratio float
+            // initialized during startup before any gameplay call to `0x002EE0F0`.
+            unsafe {
+                std::ptr::write_unaligned((base + LOCAL_BUBBLE_RATIO_GLOBAL_RVA) as *mut f32, ratio);
+            }
+        }
+        // SAFETY: `out_sphere` is the title's live 16-byte aligned sphere `(x, y, z, radius)`.
+        let sphere = unsafe { &mut *out_sphere };
+        let stock_r = sphere[3];
+        if effective > 1.0 && stock_r > 0.0 && stock_r.is_finite() {
+            sphere[3] = stock_r * effective;
+        }
+        if prev_bits != effective.to_bits() && stock_r > 0.0 && stock_r.is_finite() {
+            tracing::info!(
+                stock_radius = stock_r,
+                scaled_radius = sphere[3],
+                scale = effective,
+                ratio = 2.25f32 * effective,
+                "hook: local shadow bubble sphere radius updated live (0x002EE0F0)"
+            );
+        }
+    }
+    ok
+}
+
+fn parse_local_tier_boost(value: Option<&str>, drawn: bool) -> Option<f32> {
+    let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return drawn.then_some(LOCAL_TIER_BOOST_DEFAULT);
+    };
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "stock" | "false") {
+        return None;
+    }
+    match trimmed.parse::<f32>() {
+        Ok(boost) if boost.is_finite() && (1.0..=10.0).contains(&boost) => Some(boost),
+        _ => {
+            tracing::warn!(
+                "LARP_LOCAL_TIER_BOOST={trimmed}: expected a float in 1.0..=10.0 (e.g. 2.5); keeping stock"
+            );
+            None
+        }
+    }
+}
+
+extern "system" fn local_tier_boost_detour(reserved: u32, score: f32, flags: u32, force: u8) -> u8 {
+    type Original = extern "system" fn(u32, f32, u32, u8) -> u8;
+    // SAFETY: `csm_tuning` stored the trampoline with this exact Win64 ABI (`ecx, xmm1, r8d, r9b -> al`).
+    let original: Original = unsafe { std::mem::transmute(LOCAL_TIER_ORIG.load(Ordering::Acquire)) };
+    let boost = f32::from_bits(LOCAL_TIER_BOOST_BITS.load(Ordering::Relaxed));
+    let boosted = if score > 0.0 { score * boost } else { score };
+    let tier = original(reserved, boosted, flags, force);
+    if score > 0.0 && score <= 0.75 && boosted > 0.75 && tier == 3 {
+        let count = LOCAL_TIER_BOOSTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || count == 120 || count.is_multiple_of(3600) {
+            tracing::info!(
+                boosted_lights = count,
+                stock_score = score,
+                boosted_score = boosted,
+                "hook: promoted local shadow light to Tier 3 (LARP_LOCAL_TIER_BOOST)"
+            );
+        }
+    }
+    tier
+}
+
+fn parse_csm_lambda(value: Option<&str>) -> Option<f32> {
+    let trimmed = value.unwrap_or_default().trim();
+    if trimmed.is_empty() {
+        return Some(CSM_LAMBDA_DEFAULT);
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "stock" | "false") {
+        return None;
+    }
+    match trimmed.parse::<f32>() {
+        Ok(lambda) if lambda.is_finite() && (0.10..=0.99).contains(&lambda) => Some(lambda),
+        _ => {
+            tracing::warn!(
+                "LARP_CSM_LAMBDA={trimmed}: expected off or a number in 0.10..=0.99 (the title's is 0.90); using {CSM_LAMBDA_DEFAULT}"
+            );
+            Some(CSM_LAMBDA_DEFAULT)
+        }
+    }
+}
+
+extern "system" fn csm_pssm_detour(stock_lambda: f32) {
+    type Original = extern "system" fn(f32);
+    // SAFETY: `csm_tuning` stored the trampoline with this exact Win64 ABI (`xmm0: f32 -> void`).
+    let original: Original = unsafe { std::mem::transmute(CSM_PSSM_ORIG.load(Ordering::Acquire)) };
+    let live_lambda = larp_hle::settings::csm_lambda();
+    let active_lambda = if stock_lambda > 0.0 && (0.10..=0.99).contains(&live_lambda) {
+        live_lambda
+    } else {
+        stock_lambda
+    };
+    original(active_lambda);
+    let base = CSM_BASE.load(Ordering::Acquire);
+    if base != 0 {
+        // SAFETY: `CSM_SPLITS_RVA` holds the five live `f32` cascade splits written by `original`.
+        let splits: [f32; 5] = unsafe { std::ptr::read_unaligned((base + CSM_SPLITS_RVA) as *const [f32; 5]) };
+        let c0_bucket = (splits[1].max(0.0) * 2.0) as u32;
+        let prev_lambda = CSM_LAST_STOCK_LAMBDA.swap(stock_lambda.to_bits(), Ordering::Relaxed);
+        let prev_active = CSM_LAST_ACTIVE_LAMBDA.swap(active_lambda.to_bits(), Ordering::Relaxed);
+        let prev_c0 = CSM_LAST_C0_HALF_M.swap(c0_bucket, Ordering::Relaxed);
+        if (prev_lambda != stock_lambda.to_bits()
+            || prev_active != active_lambda.to_bits()
+            || prev_c0 != c0_bucket)
+            && CSM_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 64
+        {
+            tracing::info!(
+                stock_lambda,
+                active_lambda,
+                near = splits[0],
+                c0 = splits[1],
+                c1 = splits[2],
+                c2 = splits[3],
+                c3 = splits[4],
+                "hook: CSM cascade splits updated"
+            );
+        }
+    }
+}
+
+/// The sun's cascaded shadow maps and the lamps' shadow maps (from lmb-sun-shadow-fix, 0.8.1-shadowfix-3),
+/// for the verified retail build.
+///
+/// The sun's: a sharper high level (`LARP_CSM_RES`), a longer first cascade (`LARP_CSM_LAMBDA`, also the
+/// menu's Sun Cascade Lambda), no drops to half resolution (`LARP_CSM_NO_HALFRES`) and the whole screen in
+/// the first cascade (`LARP_CSM_FULL_FRUSTUM`). Each is on unless its switch is `off`. The title draws the
+/// sun's shadow from these maps where `rt_directional_shadows` is Low. Above it the tile classifier
+/// (`9991e29feaa26e3e`) leaves the cascades out of every tile it traces.
+///
+/// The lamps': larger maps at medium and high (`LARP_LOCAL_RES`), a wider area of sharp shadows around the
+/// player (`LARP_LOCAL_BUBBLE_SCALE`, also the menu's Local Shadow Bubble), lights that keep their large map
+/// outside it (`LARP_LOCAL_NO_DEMOTE`) and farther away (`LARP_LOCAL_TIER_BOOST`). Unset, each is on only
+/// where the lamps' shadows are not ray traced: the title draws these maps either way, and where the rays
+/// shadow nobody sees them.
+pub fn csm_tuning(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        tracing::info!("hook: shadow map tuning left out: its offsets are verified for the retail build alone");
+        return;
+    }
+    CSM_BASE.store(base, Ordering::Release);
+    let res = parse_csm_res(std::env::var("LARP_CSM_RES").ok().as_deref());
+    let lambda = parse_csm_lambda(std::env::var("LARP_CSM_LAMBDA").ok().as_deref());
+    let no_halfres = parse_csm_bool(std::env::var("LARP_CSM_NO_HALFRES").ok().as_deref());
+    let full_frustum = parse_csm_bool(std::env::var("LARP_CSM_FULL_FRUSTUM").ok().as_deref());
+    let lamps_drawn = !larp_hle::settings::lamps_ray_traced_at_start();
+    let local = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let local_res = parse_local_shadow_res(local("LARP_LOCAL_RES").as_deref(), lamps_drawn);
+    let local_no_demote = local("LARP_LOCAL_NO_DEMOTE").map_or(lamps_drawn, |v| parse_csm_bool(Some(&v)));
+    let local_tier_boost = parse_local_tier_boost(local("LARP_LOCAL_TIER_BOOST").as_deref(), lamps_drawn);
+    let local_bubble_scale = parse_local_bubble_scale(local("LARP_LOCAL_BUBBLE_SCALE").as_deref(), lamps_drawn);
+    if let Some(l) = lambda {
+        larp_hle::settings::set_csm_lambda(l);
+    }
+    if let Some(s) = local_bubble_scale {
+        larp_hle::settings::set_local_bubble_scale(s);
+    }
+    if let Some(res) = res {
+        let mut patched = CSM_RES_TABLE_STOCK;
+        patched[8..12].copy_from_slice(&res.to_le_bytes());
+        // SAFETY: `CSM_RES_TABLE_RVA` is the verified 16-byte `.rdata` table on `RETAIL_BUILD`,
+        // and no title code is running yet.
+        match unsafe { larp_loader::patch(base + CSM_RES_TABLE_RVA, &CSM_RES_TABLE_STOCK, &patched) } {
+            Ok(()) => tracing::info!(
+                "hook: CSM high resolution patched: 2048 -> {res} ({res}x{})",
+                res * 4
+            ),
+            Err(error) => tracing::warn!(%error, "hook: could not patch CSM resolution table"),
+        }
+    }
+    // Always install live F10 slider detour for Sun Cascade Lambda (pure pass-through when Stock).
+    // SAFETY: `CSM_PSSM_RVA` is verified on `RETAIL_BUILD`, its first 12 bytes are whole
+    // instructions with no branches or RIP-relative operands, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + CSM_PSSM_RVA,
+            &CSM_PSSM_ENTRY,
+            &[],
+            csm_pssm_detour as *const () as usize,
+            &CSM_PSSM_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            lambda = lambda.unwrap_or(0.0),
+            "hook: CSM PSSM lambda live F10 detour installed (0x00CC1690)"
+        ),
+        Err(error) => tracing::warn!(%error, "hook: could not install CSM PSSM lambda detour"),
+    }
+    if no_halfres {
+        // SAFETY: `CSM_HALFRES_RVA` (6 B) is verified on `RETAIL_BUILD`; its prologue is whole
+        // instructions with no branches or RIP-relative operands, and no title code runs yet.
+        match unsafe {
+            larp_loader::detour(
+                base + CSM_HALFRES_RVA,
+                &CSM_HALFRES_ENTRY,
+                &[],
+                csm_no_halfres_detour as *const () as usize,
+                &CSM_HALFRES_ORIG,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                "hook: CSM dynamic half-res fallback disabled (LARP_CSM_NO_HALFRES=1; 0x03282450 only, mgr/0x00980830 untouched)"
+            ),
+            Err(error) => tracing::warn!(%error, "hook: could not install CSM no-halfres detour"),
+        }
+    }
+    if full_frustum {
+        // SAFETY: `CSM_TIGHT_C0_CALL_RVA` is the verified 5-byte `call 0x002EE0F0` on `RETAIL_BUILD`,
+        // and no title code is running yet.
+        match unsafe { larp_loader::patch(base + CSM_TIGHT_C0_CALL_RVA, &CSM_TIGHT_C0_STOCK, &CSM_TIGHT_C0_NOP) } {
+            Ok(()) => tracing::info!(
+                "hook: CSM Cascade 0 tight-bubble shrink disabled (LARP_CSM_FULL_FRUSTUM=1; full-screen C0)"
+            ),
+            Err(error) => tracing::warn!(%error, "hook: could not patch CSM Cascade 0 tight-bubble call"),
+        }
+    }
+    if local_no_demote {
+        // SAFETY: `LOCAL_NO_DEMOTE_RVA` is the verified 3-byte `cmovne ecx, edx` at +0x01519270.
+        match unsafe {
+            larp_loader::patch(
+                base + LOCAL_NO_DEMOTE_RVA,
+                &LOCAL_NO_DEMOTE_STOCK,
+                &LOCAL_NO_DEMOTE_NOP,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                "hook: local shadow Tier 3 -> Tier 2 bubble demotion disabled (LARP_LOCAL_NO_DEMOTE=1; 0x01519270)"
+            ),
+            Err(error) => tracing::warn!(%error, "hook: could not patch local shadow Tier 3 demotion"),
+        }
+    }
+    if let Some(boost) = local_tier_boost {
+        LOCAL_TIER_BOOST_BITS.store(boost.to_bits(), Ordering::Release);
+        // SAFETY: `LOCAL_TIER_RVA` (+0x00117AB0) is verified on `RETAIL_BUILD`; its 10-byte
+        // prologue has whole instructions with no branches or RIP-relative operands.
+        match unsafe {
+            larp_loader::detour(
+                base + LOCAL_TIER_RVA,
+                &LOCAL_TIER_ENTRY,
+                &[],
+                local_tier_boost_detour as *const () as usize,
+                &LOCAL_TIER_ORIG,
+            )
+        } {
+            Ok(()) => tracing::info!(
+                boost,
+                "hook: local shadow tier distance boost installed (LARP_LOCAL_TIER_BOOST={boost:.2}; 0x00117AB0)"
+            ),
+            Err(error) => tracing::warn!(%error, "hook: could not install local shadow tier boost detour"),
+        }
+    }
+    // Always install live F10 slider detour for Local Shadow Bubble (pure pass-through when Off).
+    // SAFETY: `LOCAL_BUBBLE_SPHERE_RVA` (`0x002EE0F0`, 10-byte prologue with no branches or
+    // RIP-relative ops) is verified on `RETAIL_BUILD`.
+    match unsafe {
+        larp_loader::detour(
+            base + LOCAL_BUBBLE_SPHERE_RVA,
+            &LOCAL_BUBBLE_SPHERE_ENTRY,
+            &[],
+            local_bubble_sphere_detour as *const () as usize,
+            &LOCAL_BUBBLE_SPHERE_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            scale = local_bubble_scale.unwrap_or(1.0),
+            "hook: local shadow bubble sphere live F10 detour installed (0x002EE0F0)"
+        ),
+        Err(error) => tracing::warn!(%error, "hook: could not install local shadow bubble scale hook"),
+    }
+    if let Some(lres) = local_res {
+        let mut patched = LOCAL_RES_TABLE_STOCK;
+        patched[4..8].copy_from_slice(&lres.to_le_bytes());
+        patched[8..12].copy_from_slice(&lres.to_le_bytes());
+        // SAFETY: `LOCAL_RES_TABLE_RVA` is the verified 16-byte `.rdata` table on `RETAIL_BUILD`,
+        // and no title code is running yet.
+        match unsafe { larp_loader::patch(base + LOCAL_RES_TABLE_RVA, &LOCAL_RES_TABLE_STOCK, &patched) } {
+            Ok(()) => tracing::info!(
+                "hook: local shadow medium/high base resolution patched: 512 -> {lres} (tiers: {}/{lres}/{}/{})",
+                lres * 2,
+                lres / 2,
+                lres / 4
+            ),
+            Err(error) => tracing::warn!(%error, "hook: could not patch local shadow resolution table"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod lamp_map_tests {
+    use super::{parse_local_bubble_scale, parse_local_shadow_res, parse_local_tier_boost};
+
+    #[test]
+    fn unset_lamp_map_switches_act_only_where_the_maps_are_seen() {
+        assert_eq!(parse_local_shadow_res(None, true), Some(1024));
+        assert_eq!(parse_local_tier_boost(None, true), Some(2.5));
+        assert_eq!(parse_local_bubble_scale(Some(" "), true), Some(2.5));
+        assert_eq!(parse_local_shadow_res(None, false), None);
+        assert_eq!(parse_local_tier_boost(None, false), None);
+        assert_eq!(parse_local_bubble_scale(None, false), None);
+    }
+
+    #[test]
+    fn a_lamp_map_switch_that_is_set_wins_over_both() {
+        for drawn in [true, false] {
+            assert_eq!(parse_local_shadow_res(Some("off"), drawn), None);
+            assert_eq!(parse_local_shadow_res(Some("768"), drawn), Some(768));
+            assert_eq!(parse_local_shadow_res(Some("600"), drawn), None);
+            assert_eq!(parse_local_shadow_res(Some("2048"), drawn), None);
+            assert_eq!(parse_local_tier_boost(Some("off"), drawn), None);
+            assert_eq!(parse_local_tier_boost(Some("4"), drawn), Some(4.0));
+            assert_eq!(parse_local_tier_boost(Some("0.5"), drawn), None);
+            assert_eq!(parse_local_bubble_scale(Some("Off"), drawn), None, "as the menu writes it");
+            assert_eq!(parse_local_bubble_scale(Some("3.50"), drawn), Some(3.5));
+            assert_eq!(parse_local_bubble_scale(Some("9"), drawn), None);
+        }
     }
 }
 
 #[cfg(test)]
 mod ultra_plus_tests {
-    use super::{ULTRA_PLUS_POOL, title_edits};
+    use super::{
+        ULTRA_PLUS_POOL, parse_csm_bool, parse_csm_lambda, parse_csm_res, title_edits,
+    };
+
+    #[test]
+    fn csm_env_parsers_validate_bounds() {
+        assert_eq!(parse_csm_res(None), Some(3072));
+        assert_eq!(parse_csm_res(Some(" ")), Some(3072));
+        assert_eq!(parse_csm_res(Some("off")), None);
+        assert_eq!(parse_csm_res(Some("2560")), Some(2560));
+        assert_eq!(parse_csm_res(Some("3072")), Some(3072));
+        assert_eq!(parse_csm_res(Some("3000")), Some(3072));
+        assert_eq!(parse_csm_res(Some("8192")), Some(3072));
+
+        assert_eq!(parse_csm_lambda(None), Some(0.78));
+        assert_eq!(parse_csm_lambda(Some("Stock")), None, "as the menu writes it");
+        assert_eq!(parse_csm_lambda(Some("stock")), None);
+        assert_eq!(parse_csm_lambda(Some("0.84")), Some(0.84));
+        assert_eq!(parse_csm_lambda(Some("0.01")), Some(0.78));
+        assert_eq!(parse_csm_lambda(Some("1.20")), Some(0.78));
+
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert!(parse_csm_bool(on), "{on:?}");
+        }
+        for off in ["0", " Off ", "false", "no", "stock"] {
+            assert!(!parse_csm_bool(Some(off)), "{off}");
+        }
+    }
 
     #[test]
     fn the_pool_edit_sends_level_3_and_above_where_level_3_went() {

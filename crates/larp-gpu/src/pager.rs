@@ -507,7 +507,8 @@ const FREE_RAM_RESERVE: u64 = 12 << 30;
 const FREE_COMMIT_RESERVE: u64 = 14 << 30;
 const GROWTH_STEP: u64 = 256 << 20;
 
-fn available_system_memory() -> Option<(u64, u64)> {
+/// The PC's free physical memory and the commit left, in bytes.
+pub fn available_system_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -537,6 +538,37 @@ fn scale_category(value: u64, own: u64, chosen: u64) -> u64 {
     }
     let scaled = u128::from(value) * u128::from(chosen) / u128::from(own);
     (scaled as u64) & !(PAGE as u64 - 1)
+}
+
+/// The part of a raised pool its categories fill together ([`filling_shares`]), in thirds.
+const SHARES_THIRDS: u128 = 2;
+
+/// The category budgets for a pool raised from `own` to `target`, large enough to use it.
+///
+/// The title's ten together are 42 % of its pool (2,618 of 6,236 MB), and a category over its own is thinned however
+/// empty the pool is. Scaled with the pool alone, 12 GB gave them 5,157 MB, 3,655 of it to the largest: the rest
+/// of the pool was out of reach. Here they grow by one factor until they are two thirds of the pool, and the last
+/// third stays for what the title streams outside them. Entries [`scale_category`] leaves alone stay as they are, and
+/// none comes out smaller than it does there.
+fn filling_shares(title: [u64; CATEGORIES], own: u64, target: u64) -> [u64; CATEGORIES] {
+    let plain = title.map(|c| scale_category(c, own, target));
+    let sum = |of: &[u64; CATEGORIES]| -> u128 { (0..CATEGORIES).filter(|&i| plain[i] != title[i]).map(|i| u128::from(of[i])).sum() };
+    let (all, wanted) = (sum(&title), u128::from(target) * SHARES_THIRDS / 3);
+    if target <= own || all == 0 || sum(&plain) >= wanted {
+        return plain;
+    }
+    std::array::from_fn(|i| {
+        if plain[i] == title[i] {
+            return plain[i];
+        }
+        ((u128::from(title[i]) * wanted / all) as u64 & !(PAGE as u64 - 1)).max(plain[i])
+    })
+}
+
+/// `LARP_STREAM_SHARES` (default on; `0` scales the category budgets with the pool alone).
+fn stream_shares_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&ON, "LARP_STREAM_SHARES", "the shares of the raised stream pool fill two thirds of it")
 }
 
 const KEEP_CATEGORY_AT_OR_UNDER: u64 = 16 << 20;
@@ -590,9 +622,18 @@ fn lower_budget() {
                         // SAFETY: the title's ten category budgets in its mapped image during pager init.
                         unsafe {
                             c[0] = at.read_volatile();
-                            c[1] = scale_category(c[0], own, target);
-                            at.write_volatile(c[1]);
                         }
+                    }
+                    let title: [u64; CATEGORIES] = std::array::from_fn(|i| categories[i][0]);
+                    let chosen = if stream_shares_on() {
+                        filling_shares(title, own, target)
+                    } else {
+                        title.map(|c| scale_category(c, own, target))
+                    };
+                    for (i, c) in categories.iter_mut().enumerate() {
+                        c[1] = chosen[i];
+                        // SAFETY: as above.
+                        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(c[1]) };
                     }
                     // SAFETY: the title's pool budget in its mapped image during pager init.
                     unsafe { (t.budget as *mut u64).write_volatile(target) };
@@ -2357,6 +2398,30 @@ mod tests {
         assert_eq!(scale_category(3 * page + 1, old, old / 2), page);
         assert_eq!(scale_category(3 * page, old, old), 3 * page);
         assert_eq!(scale_category(3 * page, 0, new), 3 * page);
+    }
+
+    #[test]
+    fn the_shares_of_a_raised_pool_fill_two_thirds_of_it_in_the_titles_proportion() {
+        let mb = |v: u64| v << 20;
+        let title = [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(mb);
+        for target in [8u64 << 30, 12 << 30, 16 << 30] {
+            let got = filling_shares(title, SERIES_X_POOL, target);
+            let sum: u64 = got.iter().sum();
+            assert!(sum <= target / 3 * 2 && sum > target / 3 * 2 - mb(1), "{target:#x}: {sum:#x}");
+            for i in 0..CATEGORIES {
+                assert!(got[i] >= scale_category(title[i], SERIES_X_POOL, target) && got[i] % PAGE as u64 == 0);
+            }
+            assert_eq!(got[9], 0);
+            assert!((got[0] as f64 / got[1] as f64 - 1855.0 / 246.0).abs() < 0.01);
+        }
+        assert_eq!(filling_shares(title, SERIES_X_POOL, 16 << 30)[0] >> 20, 7739);
+        // A pool not raised, entries that are no budgets, and shares that fill it already stay.
+        assert_eq!(filling_shares(title, SERIES_X_POOL, SERIES_X_POOL), title);
+        let mut odd = title;
+        odd[9] = u64::MAX;
+        assert_eq!(filling_shares(odd, SERIES_X_POOL, 12 << 30)[9], u64::MAX);
+        let full = [SERIES_X_POOL / 10 & !0xFFFF; CATEGORIES];
+        assert_eq!(filling_shares(full, SERIES_X_POOL, 12 << 30), full.map(|c| scale_category(c, SERIES_X_POOL, 12 << 30)));
     }
 
     #[test]

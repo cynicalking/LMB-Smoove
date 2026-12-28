@@ -51,25 +51,20 @@ impl fmt::Display for PresetError {
 
 impl std::error::Error for PresetError {}
 
-pub static BUILTIN_PRESETS: LazyLock<[Preset; 5]> = LazyLock::new(|| {
+/// The consoles' presets, and the build's own (`high_end_pc`, "It's Over"), which stands last.
+pub static BUILTIN_PRESETS: LazyLock<[Preset; 6]> = LazyLock::new(|| {
     [
-        builtin("ps5_pro", "series-x", "balanced", true, true, PS5_PRO_GAME),
-        builtin("series_x", "series-x", "quality", false, true, &[]),
-        builtin("series_s", "series-s", "balanced", false, false, &[]),
-        builtin("low_spec_8gb", "series-s", "quality", false, false, &[]),
-        builtin(
-            "high_end_pc",
-            "series-x",
-            "balanced",
-            true,
-            true,
-            HIGH_END_GAME,
-        ),
+        builtin("ps5_pro", "series-x", "quality", PS5_PRO, PS5_PRO_SHADOWS),
+        builtin("ps5_pro_lite", "series-x", "quality", PS5_PRO, PS5_PRO_LITE_SHADOWS),
+        builtin("series_x", "series-x", "quality", CONSOLE, &[]),
+        builtin("series_s", "series-s", "balanced", CONSOLE, &[]),
+        builtin("low_spec_8gb", "series-s", "quality", CONSOLE, LOW_SPEC),
+        builtin("high_end_pc", "series-x", "quality", ITS_OVER, &[]),
     ]
 });
 
 /// Every setting key owned by built-in graphics presets: every `PresetScope::Quality`
-/// row in `REGISTRY` plus all 73 `RAW_BLOCK_REGISTRY` keys.
+/// row in `REGISTRY` plus all `RAW_BLOCK_REGISTRY` keys.
 fn all_quality_keys() -> BTreeSet<(&'static str, &'static str)> {
     let mut keys = BTreeSet::new();
     for def in REGISTRY {
@@ -83,65 +78,24 @@ fn all_quality_keys() -> BTreeSet<(&'static str, &'static str)> {
     keys
 }
 
+/// A preset of `values` and then `more` over what every preset sets; a key in several counts as its last.
 fn builtin(
     name: &str,
     console: &str,
     mode: &str,
-    rr: bool,
-    boost: bool,
-    game: &[(&'static str, &str)],
+    values: &[(&'static str, &str)],
+    more: &[(&'static str, &str)],
 ) -> Preset {
     let mut doc = LmbDoc::new();
-    let low_spec = name == "low_spec_8gb";
-    let beer_rr = matches!(name, "ps5_pro" | "high_end_pc");
     doc.set("meta", "console", console);
-    for (key, value) in [
-        ("upscaler", "dlss"),
-        ("upscaler_mode", mode),
-        ("rr_mode", "default"),
-        ("fg_backend", "auto"),
-        ("fg_multiplier", "2x"),
-        (
-            "latency_mode",
-            if boost { "reflex_boost" } else { "reflex" },
-        ),
-        ("low_memory", if low_spec { "on" } else { "auto" }),
-        ("ui_half", "default"),
-        ("vram_limit", if low_spec { "85" } else { "off" }),
-        ("rr_rt_blend", "off"),
-        ("rt_ultra", if beer_rr { "crisp" } else { "off" }),
-        ("dlss_preset", "default"),
-    ] {
-        doc.set("graphics", key, value);
-    }
-    for (key, value) in [
-        ("ray_reconstruction", rr),
-        ("tree_tessellation", false),
-        ("rt_gi_ultra", false),
-        ("hair_tile_shadows", true),
-        ("aniso_16", true),
-        ("weather_fix", true),
-        ("rain_fix", true),
-        ("water_disturber_order", true),
-    ] {
-        doc.set("graphics", key, LmbValue::Bool(value));
-    }
-    doc.set(
-        "graphics",
-        "stream_budget",
-        LmbValue::Int(if low_spec { 3600 } else { 0 }),
-    );
-    if beer_rr {
-        doc.set("graphics", "rr_raw", LmbValue::Bool(true));
-    }
-
+    doc.set("graphics", "upscaler_mode", mode);
     // Built-in presets own and reset EVERY PresetScope::Quality row and EVERY
     // RAW_BLOCK_REGISTRY key not explicitly stamped by this preset.
     let mut owned = all_quality_keys();
-    for &(key, value) in game {
+    for &(key, value) in COMMON.iter().chain(values).chain(more) {
         let (section, key) = game_location(key);
         let value = validated(section, key, &LmbValue::from(value))
-            .expect("shipped game setting must match the registry");
+            .unwrap_or_else(|| panic!("{name}: {key} = {value} is no value of the registry's"));
         doc.set(section, key, value);
     }
     owned.retain(|&(section, key)| doc.get(section, key).is_none());
@@ -160,7 +114,7 @@ fn game_location(key: &'static str) -> (&'static str, &'static str) {
     };
     if let Some(def) = REGISTRY
         .iter()
-        .find(|def| def.section == "graphics" && def.key == key)
+        .find(|def| matches!(def.section, "graphics" | "smoove") && def.key == key)
     {
         return (def.section, def.key);
     }
@@ -355,120 +309,189 @@ fn validated(section: &str, key: &str, value: &LmbValue) -> Option<LmbValue> {
     canonical_value(def, value)
 }
 
-const HIGH_END_GAME: &[(&str, &str)] = &[
-    ("lighting_quality", "ultra"),
-    ("particle_quality", "ultra"),
-    ("subsurface_scatter_quality", "ultra"),
-    ("tessellation", "ultra"),
-    ("texture_quality", "ultra"),
-    ("volumetrics_quality", "ultra"),
-    ("water_quality", "high"),
-    ("async_compute_enabled", "off"),
+/// What every preset sets, unless it says otherwise itself.
+const COMMON: &[(&str, &str)] = &[
+    ("upscaler", "dlss"),
+    ("ray_reconstruction", "off"),
+    ("rr_mode", "default"),
+    ("dlss_preset", "default"),
+    ("rr_rt_blend", "off"),
+    ("rt_ultra", "off"),
+    ("fg_backend", "auto"),
+    ("fg_multiplier", "2x"),
+    ("latency_mode", "reflex"),
+    ("low_memory", "auto"),
+    ("ui_half", "default"),
+    ("vram_limit", "off"),
+    ("stream_budget", "0"),
+    ("tree_tessellation", "off"),
+    ("rt_gi_ultra", "off"),
+    ("hair_tile_shadows", "on"),
+    ("aniso_16", "on"),
+    ("weather_fix", "on"),
+    ("rain_fix", "on"),
+    ("water_disturber_order", "on"),
+];
+
+/// The world as the consoles have it: none of LMB Smoove's reach. Its repairs stay (hair in shadows,
+/// textures that are kept, leaves with their shapes).
+const CONSOLE: &[(&str, &str)] = &[
+    ("tree_reach", "1"),
+    ("tree_detail", "0"),
+    ("real_houses", "1"),
+    ("textures_finer", "1"),
+    ("textures_for_output", "off"),
+    ("texture_ask", "0"),
+    ("rt_smallest", "off"),
+    ("light_shadows", "off"),
+];
+
+const LOW_SPEC: &[(&str, &str)] = &[
+    ("low_memory", "on"),
+    ("vram_limit", "85"),
+    ("stream_budget", "3600"),
+    ("texture_hold", "0"),
+];
+
+/// The PS5 Pro's own profile, as Tex2 read it out of the game's files in November 2026 (29 rows, in the press at
+/// Notebookcheck and WindowsForum; Rockstar has not confirmed it). 1440p drawn, no frame generation and the game's
+/// own filters, as on the console. What the table does not name stays as the game has it.
+const PS5_PRO: &[(&str, &str)] = &[
+    ("fg_multiplier", "off"),
+    ("tree_reach", "1"),
+    ("tree_detail", "0"),
+    ("real_houses", "1"),
+    ("textures_finer", "1"),
+    ("textures_for_output", "off"),
+    ("texture_ask", "0"),
+    ("rt_smallest", "off"),
+    ("light_shadows", "off"),
+    ("global_illumination_quality", "high"),
+    ("bvh_quality", "ultra"),
+    ("tessellation", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("hair_simulation_quality", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_grass_shadows", "medium"),
+    ("tree_quality", "medium"),
+    ("imposter_quality", "medium"),
+    ("texture_streaming_quality", "medium"),
+    ("timecycle_quality", "medium"),
+    ("decoration_resolution_shift", "0"),
+    ("particle_lighting_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("vehicle_hd_count", "2"),
+    ("weapon_max_texture_quality", "medium"),
+    ("volumetrics_lighting_quality", "medium"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+];
+
+/// Its ray-traced shadows of the sun and of lamps, at the console's own rates (half and less, and the game's filter).
+const PS5_PRO_SHADOWS: &[(&str, &str)] = &[
+    ("rt_directional_shadows", "high"),
+    ("rt_local_shadows", "high"),
+    ("rt_lod_light_shadows", "on"),
+    ("rt_dynamic_shadows", "on"),
+    ("sun_rays", "off"),
+    ("sun_full_rate", "off"),
+    ("lamp_rays", "off"),
+    ("directional_shadow_quality", "low"),
+    ("local_shadow_quality", "low"),
+    ("directional_screen_space_shadow_quality", "0"),
+];
+
+/// The same without them: shadow maps, larger and with the sharp part over the whole screen (lmb-sun-shadow-fix).
+const PS5_PRO_LITE_SHADOWS: &[(&str, &str)] = &[
+    ("rt_directional_shadows", "low"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_dynamic_shadows", "off"),
+    ("directional_shadow_quality", "high"),
+    ("csm_res", "3072"),
+    ("csm_full_frustum", "on"),
+    ("soft_shadows", "low"),
+    ("local_shadow_quality", "medium"),
+    ("directional_screen_space_shadow_quality", "1"),
+];
+
+/// "It's Over (High End PC)": the settings LMB Smoove is made with and for (RTX 5090, 2026-12-28).
+const ITS_OVER: &[(&str, &str)] = &[
+    ("ray_reconstruction", "on"),
+    ("rr_mode", "quality"),
+    ("rr_raw", "on"),
+    ("rt_ultra", "crisp"),
+    ("dlss_preset", "l"),
+    ("fg_multiplier", "4x"),
+    ("sharpening", "0.3"),
+    ("sharpen_mode", "cas"),
+    ("stream_budget", "16384"),
+    ("lod_scale", "1.5"),
+    ("view_distance", "1.5"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "low"),
+    ("soft_shadows", "low"),
+    ("reflection_quality", "high"),
+    ("tree_reach", "2.5"),
+    ("tree_detail", "4"),
+    ("real_houses", "2"),
+    ("textures_finer", "2.5"),
+    ("textures_for_output", "on"),
+    ("texture_ask", "300"),
+    ("texture_hold", "10000"),
+    ("sun_rays", "4"),
+    ("sun_full_rate", "on"),
+    ("sun_leaf_alpha", "on"),
+    ("hair_sun_shadows", "on"),
+    ("hair_lamp_shadows", "on"),
+    ("lamp_rays", "auto"),
+    ("light_shadows", "on"),
+    ("light_shadows_reach", "2.5"),
+    ("rt_smallest", "0.5"),
+    ("csm_res", "off"),
+    ("csm_full_frustum", "off"),
+    ("gi_history", "0.98"),
+    ("gi_steady", "off"),
+    ("rr_finish_guide", "off"),
+    ("rt_positions_mb", "2048"),
+    ("reflex_wait", "off"),
+    ("bvh_quality", "ultra+"),
     ("damage_models_enabled", "on"),
     ("decal_quality", "ultra"),
     ("decoration_resolution_shift", "0"),
     ("deepsurface_quality", "high"),
+    ("directional_screen_space_shadow_quality", "0"),
     ("fur_display_quality", "ultra"),
+    ("global_illumination_quality", "high"),
     ("hair_gpu_memory_budget", "ultra"),
     ("hair_simulation_quality", "ultra"),
-    ("tex_lod_scale_global", "4"),
-    ("tex_lod_scale_mat_high", "1"),
-    ("tex_lod_scale_mat_med", "2"),
-    ("tex_lod_scale_mat_low", "2"),
-    ("tex_lod_scale_buildings", "2"),
-    ("tex_lod_scale_objects", "2"),
-    ("tex_lod_scale_hd", "4"),
-    ("tex_lod_scale_orphan_hd", "4"),
-    ("tex_lod_scale_lod", "8"),
-    ("tex_lod_scale_slod1", "16"),
-    ("tex_lod_scale_slod2", "32"),
-    ("tex_lod_scale_slod3", "64"),
-    ("tex_lod_scale_slod4", "128"),
-    ("small_cull_threshold", "4"),
-    ("max_tex_upgrades_per_frame", "40"),
-    ("texture_streaming_quality", "ultra"),
-    ("ped_max_texture_quality", "ultra"),
-    ("ped_prop_max_texture_quality", "ultra"),
-    ("pom_quality", "ultra"),
-    ("shadow_alpha_shadow_quality", "high"),
-    ("shadow_alpha_tinted_shadows", "on"),
-    ("shadow_grass_shadows", "ultra"),
-    ("shadow_long_shadows", "on"),
-    ("shadow_particle_shadows", "on"),
-    ("ssro_sample_count", "8"),
-    ("vehicle_lod_bias", "-0.5"),
-    ("vehicle_max_texture_quality", "ultra"),
-    ("vehicle_hd_count", "8"),
-    ("volumetrics_lighting_quality", "ultra"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
-    ("water_lighting_quality", "ultra"),
-    ("water_simulation_quality", "ultra"),
-    ("water_surface_wave_sim_quality", "ultra"),
-    ("water_tessellation_quality", "ultra"),
-    ("weapon_max_texture_quality", "ultra"),
-    ("map_msaa", "on"),
-    ("vrs_enabled", "off"),
-    ("timecycle_quality", "ultra"),
-    ("manual_mip_bias", "0"),
-    ("bvh_quality", "ultra+"),
-    ("rt_directional_shadows", "low"),
-    ("rt_lod_light_shadows", "on"),
-    ("rt_dynamic_shadows", "on"),
-    ("global_illumination_quality", "high"),
-    ("reflection_quality", "ultra"),
-    ("mirror_quality", "ultra"),
-    ("directional_shadow_quality", "ultra"),
-    ("local_shadow_quality", "ultra"),
-    ("shadow_soft_shadows", "ultra"),
-    ("directional_screen_space_shadow_quality", "3"),
-];
-
-const PS5_PRO_GAME: &[(&str, &str)] = &[
     ("lighting_quality", "high"),
+    ("max_tex_upgrades_per_frame", "40"),
+    ("mirror_quality", "ultra"),
     ("particle_quality", "high"),
-    ("subsurface_scatter_quality", "high"),
-    ("tessellation", "high"),
-    ("texture_quality", "high"),
-    ("volumetrics_quality", "high"),
-    ("water_quality", "high"),
-    ("async_compute_enabled", "off"),
-    ("damage_models_enabled", "on"),
-    ("decal_quality", "high"),
-    ("decoration_resolution_shift", "0"),
-    ("deepsurface_quality", "high"),
-    ("fur_display_quality", "high"),
-    ("hair_gpu_memory_budget", "high"),
-    ("hair_simulation_quality", "high"),
-    ("max_tex_upgrades_per_frame", "20"),
-    ("texture_streaming_quality", "high"),
-    ("ped_max_texture_quality", "ultra"),
     ("ped_prop_max_texture_quality", "ultra"),
-    ("pom_quality", "high"),
+    ("rt_directional_shadows", "high"),
+    ("rt_dynamic_shadows", "on"),
+    ("rt_local_shadows", "high"),
+    ("rt_lod_light_shadows", "on"),
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
     ("shadow_grass_shadows", "high"),
-    ("shadow_long_shadows", "on"),
     ("shadow_particle_shadows", "on"),
+    ("subsurface_scatter_quality", "ultra"),
+    ("tessellation", "ultra"),
+    ("tex_lod_scale_global", "4"),
+    ("texture_streaming_quality", "ultra"),
+    ("timecycle_quality", "medium"),
+    ("tree_quality", "ultra"),
+    ("vehicle_hd_count", "4"),
     ("vehicle_max_texture_quality", "ultra"),
-    ("vehicle_hd_count", "2"),
     ("volumetrics_lighting_quality", "medium"),
     ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("vrs_enabled", "off"),
     ("water_lighting_quality", "high"),
     ("water_simulation_quality", "high"),
     ("water_surface_wave_sim_quality", "high"),
-    ("weapon_max_texture_quality", "high"),
-    ("map_msaa", "on"),
-    ("vrs_enabled", "off"),
-    ("timecycle_quality", "medium"),
-    ("bvh_quality", "ultra"),
-    ("rt_directional_shadows", "low"),
-    ("rt_lod_light_shadows", "on"),
-    ("rt_dynamic_shadows", "on"),
-    ("global_illumination_quality", "high"),
-    ("reflection_quality", "high"),
-    ("mirror_quality", "high"),
-    ("directional_shadow_quality", "high"),
-    ("local_shadow_quality", "medium"),
-    ("shadow_soft_shadows", "high"),
-    ("directional_screen_space_shadow_quality", "2"),
+    ("weapon_max_texture_quality", "ultra"),
 ];

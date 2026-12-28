@@ -86,7 +86,7 @@ thread_local! {
 /// cached thread-local high-resolution waitable timer plus a short spin tail.
 /// Returns immediately without yielding on `Duration::ZERO` (zero-timeout
 /// origin polls and already-late frames).
-fn sleep_precise(dur: Duration) {
+pub(crate) fn sleep_precise(dur: Duration) {
     if dur.is_zero() {
         return;
     }
@@ -817,6 +817,7 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::cardmem::outputdetail::tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

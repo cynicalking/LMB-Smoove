@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::{Scope, Store, cached_blob, end, name_with_hdr, path_of, pipeline_in};
+use super::{Scope, Store, cached_blob, end, name_with_layer, path_of, pipeline_in};
 use crate::host;
 
 const WORDS: usize = 64;
@@ -218,7 +218,7 @@ fn native_windows_compute_blob_dispatch() {
     )
     .unwrap();
     let code = host::compile(SHADER, s!("main"), s!("cs_5_1")).unwrap();
-    let name = name_with_hdr("compute", b"u0", &[&code], "", false);
+    let name = name_with_layer("compute", b"u0", &[&code], "", None);
     let output = || {
         buffer(
             &device,

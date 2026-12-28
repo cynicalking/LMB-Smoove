@@ -34,7 +34,7 @@ pub(crate) const GLASS_OWNERS: Slot = (1, 40);
 pub(crate) const BIAS_BYTES: usize = water::BIAS_AT as usize + 4;
 
 const FRAMES_KEPT: usize = 8;
-const SURFACE_FORMATS: &[DXGI_FORMAT] =
+pub(super) const SURFACE_FORMATS: &[DXGI_FORMAT] =
     &[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS];
 const DEPTH_FORMATS: &[DXGI_FORMAT] = &[
     DXGI_FORMAT_R32_FLOAT,
@@ -529,8 +529,14 @@ pub(crate) fn submitted<T>(key: FrameKey, layouts: Arc<PrefixLayouts>, run: impl
 
 pub(crate) fn prefix_views(frame: FrameKey) -> PrefixLayouts {
     let frames = frames();
-    let Some((_, held)) = frames.iter().find(|(key, _)| *key == frame) else { return Vec::new() };
-    held.views().into_iter().filter(|view| !view.copy.pooled()).map(|view| (view.copy.clone(), None)).collect()
+    [Some(frame), frame.before()]
+        .into_iter()
+        .flatten()
+        .filter_map(|of| frames.iter().find(|(key, _)| *key == of))
+        .flat_map(|(_, held)| held.views())
+        .filter(|view| !view.copy.pooled())
+        .map(|view| (view.copy.clone(), None))
+        .collect()
 }
 
 pub(crate) fn translating<T>(
@@ -558,6 +564,16 @@ impl FrameKey {
         match self {
             Self::Boot { generation, .. } => generation == state::boot_generation(),
             Self::Legacy(_) => true,
+        }
+    }
+
+    /// The frame just before. The number can change between the recording (or, with `LARP_DEFER_LISTS`, the
+    /// submission) of a frame's water and glass passes and that of its evaluate. Where it does so at every frame, each
+    /// evaluate finds nothing and each capture goes unused: `ring_miss` in the log grows with the presents.
+    fn before(self) -> Option<Self> {
+        match self {
+            Self::Boot { generation, sequence } => Some(Self::Boot { generation, sequence: sequence.checked_sub(1)? }),
+            Self::Legacy(_) => None,
         }
     }
 }
@@ -608,6 +624,23 @@ impl Held {
             GLASS_SUPERSEDED.fetch_add(u64::from(self.glass.is_some()), Relaxed);
             self.glass = later.glass;
         }
+    }
+
+    /// Takes from `before` what was not seen here; whether a layer came of it.
+    fn fill_from(&mut self, before: &mut Self) -> bool {
+        let had = (self.water.is_some(), self.glass.is_some());
+        if !self.water_seen {
+            self.water_seen = before.water_seen;
+            self.water = before.water.take();
+        }
+        if !self.water_owners_seen {
+            self.water_owners_seen = before.water_owners_seen;
+            self.water_owners = before.water_owners.take();
+        }
+        if self.glass.is_none() {
+            self.glass = before.glass.take();
+        }
+        had != (self.water.is_some(), self.glass.is_some())
     }
 
     fn is_empty(&self) -> bool {
@@ -760,12 +793,20 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
         RING_MISS.fetch_add(1, Relaxed);
         return Held::default();
     }
-    let mut held = lookup_frame(&mut frames(), frame, true);
+    let (mut held, mut before) = {
+        let mut frames = frames();
+        let held = lookup_frame(&mut frames, frame, true);
+        (held, frame.before().map(|before| lookup_frame(&mut frames, before, true)).unwrap_or_default())
+    };
     LOCAL.with(|local| {
         if let Some(local) = local.borrow().as_ref() {
             held.merge(std::mem::take(&mut *local.lock().unwrap_or_else(|e| e.into_inner())));
         }
     });
+    if held.fill_from(&mut before) {
+        FRAME_BEFORE.fetch_add(1, Relaxed);
+    }
+    before.note_unused();
     if held.is_empty() {
         RING_MISS.fetch_add(1, Relaxed);
     }
@@ -802,6 +843,11 @@ pub(crate) fn test_has_owners(key: FrameKey) -> bool {
     take(key).water_owners.is_some()
 }
 
+#[cfg(test)]
+pub(crate) fn test_eval_takes_owners(key: FrameKey) -> bool {
+    take_for_eval(key).water_owners.is_some()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub water_captured: u64,
@@ -818,6 +864,8 @@ pub(crate) struct Counts {
     pub water_superseded: u64,
     pub glass_superseded: u64,
     pub ring_miss: u64,
+    /// Evaluates that took a layer from the frame just before.
+    pub frame_before: u64,
     pub predicated_captures: u64,
 }
 
@@ -836,6 +884,7 @@ static GLASS_UNUSED: AtomicU64 = AtomicU64::new(0);
 static WATER_SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static GLASS_SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static RING_MISS: AtomicU64 = AtomicU64::new(0);
+static FRAME_BEFORE: AtomicU64 = AtomicU64::new(0);
 static PREDICATED_CAPTURES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn counts() -> Counts {
@@ -854,6 +903,7 @@ pub(crate) fn counts() -> Counts {
         water_superseded: WATER_SUPERSEDED.load(Relaxed),
         glass_superseded: GLASS_SUPERSEDED.load(Relaxed),
         ring_miss: RING_MISS.load(Relaxed),
+        frame_before: FRAME_BEFORE.load(Relaxed),
         predicated_captures: PREDICATED_CAPTURES.load(Relaxed),
     }
 }
@@ -1731,6 +1781,72 @@ mod tests {
             "glass runs after water on the same pixel"
         );
         frames().retain(|(frame, _)| *frame != key);
+    }
+
+    /// The frame's number can change between the recording (or the submission) of the water and glass passes and that of
+    /// the evaluate of the same frame. In the game, on 2026-12-23, some 1,200 evaluates found nothing in the last 50
+    /// seconds of a session while the captures of every frame went unused; the log does not say in which order they came.
+    #[test]
+    fn rrraw_surfaces_an_evaluate_takes_what_the_frame_just_before_left_and_only_once() {
+        let key = |sequence| FrameKey::Boot { generation: state::boot_generation(), sequence };
+        let picture = || TitleView::of_copy(test_owners_copy(), Kind::Shader);
+        let water = |at, surface: &TitleView| {
+            held_of(&mut frames(), key(at)).merge(Held {
+                water: Some(WaterPrepass { surface: surface.clone(), depth: picture(), hit: picture(), bias: Bias::Cpu(0.0) }),
+                water_seen: true,
+                ..Held::default()
+            });
+        };
+        let glass = |at, layer: &TitleView| {
+            held_of(&mut frames(), key(at)).merge(Held {
+                glass: Some(GlassResolve { layer: layer.clone(), distance: picture(), owners: None }),
+                ..Held::default()
+            });
+        };
+        let same = |a: &TitleView, b: &TitleView| Arc::ptr_eq(&a.copy, &b.copy);
+        let is_water = |held: &Held, of: &TitleView| held.water.as_ref().is_some_and(|water| same(&water.surface, of));
+        let is_glass = |held: &Held, of: &TitleView| held.glass.as_ref().is_some_and(|glass| same(&glass.layer, of));
+        let [one, two, three] = [picture(), picture(), picture()];
+
+        // Each evaluate one ahead of its frame's captures, frame after frame.
+        for (at, of) in [(80_000, &one), (80_001, &two), (80_002, &three)] {
+            water(at, of);
+            glass(at, of);
+            assert_eq!(prefix_views(key(at + 1)).len(), 5, "their layouts are asked for under the evaluate's number too");
+            let held = take_for_eval(key(at + 1));
+            assert!(is_water(&held, of) && is_glass(&held, of), "the evaluate uses its own frame's captures");
+            assert!(take_for_eval(key(at + 1)).is_empty(), "never one twice");
+        }
+
+        // Never an older one.
+        water(80_010, &one);
+        assert!(take_for_eval(key(80_012)).is_empty());
+
+        // The frame's own come first, and what it passed over is not gone back to.
+        water(80_020, &one);
+        glass(80_020, &one);
+        water(80_021, &two);
+        glass(80_021, &two);
+        let held = take_for_eval(key(80_021));
+        assert!(is_water(&held, &two) && is_glass(&held, &two));
+        assert!(take_for_eval(key(80_021)).is_empty());
+
+        // The number changed between the two passes: each layer from where it is.
+        water(80_030, &one);
+        glass(80_031, &two);
+        let held = take_for_eval(key(80_031));
+        assert!(is_water(&held, &one) && is_glass(&held, &two));
+
+        // Water refused in this frame stays refused.
+        water(80_040, &one);
+        held_of(&mut frames(), key(80_041)).merge(Held { water_seen: true, ..Held::default() });
+        assert!(take_for_eval(key(80_041)).water.is_none());
+
+        // Nor one of a generation that has ended.
+        let of_before = FrameKey::Boot { generation: state::boot_generation() + 1, sequence: 80_050 };
+        held_of(&mut frames(), of_before).water_owners_seen = true;
+        assert!(take_for_eval(key(80_051)).is_empty());
+        frames().retain(|(of, _)| !matches!(of, FrameKey::Boot { sequence: 80_000..=80_060, .. }));
     }
 
     #[test]

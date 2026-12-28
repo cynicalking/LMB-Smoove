@@ -1,5 +1,12 @@
 # Optional Shader Overrides
 
+The `.hlsl`, `.hlsli`, `.views` and `.interface` files here are Fidelity's (GPL-3.0-or-later) for the
+ray-traced shadows of lamps (`CS_TraceShadowRays_*`, `CS_DenoiseShadowMaskPoissonDisc*`) and of the sun
+(`CS_RTShadowTrace32*`, `CS_RTDistant*`). The build compiles them to `target/shader-replace/`; ship that
+folder's contents as `bin/shader-replace/`. Changed from Fidelity's: the number of extra sun rays comes from
+`LARP_SUN_RAYS` (`sun_ss_rays` in `sun_supersample.hlsli`, `crates/larp-gpu/src/rr_sun.rs`).
+Everything below is LMB's own note on the folder.
+
 In v0.6.0 all title shaders (ray-query sites, non-RT compute/pixel/mesh rules, and HDR/vignette
 composites) are translated directly by `larp-shader` with zero shipped `.hlsl` replacements.
 

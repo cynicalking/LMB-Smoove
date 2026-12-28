@@ -346,6 +346,24 @@ struct AlignedHint(FILE_IO_PRIORITY_HINT_INFO);
 static LOW_IO_PRIO_ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static LOW_IO_PRIO_REJECTED: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// The job this worker runs is one a frame may wait on (set for its length in `work`).
+    static FOREGROUND_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_DSTORAGE_FG_PLAIN_IO` (default on; `0` or `off` turns it off): reads of the mip and texture class go
+/// through handles with no low I/O priority hint, so they are not queued behind a background read of the
+/// same drive. Only where the low hint is on at all. (Beer 0.15.5's, GPL-3.0-or-later.)
+fn plain_foreground_io() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = low_io_priority_enabled()
+            && low_io_priority(std::env::var("LARP_DSTORAGE_FG_PLAIN_IO").ok().as_deref(), false);
+        tracing::info!(on, "dstorage: textures and their levels are read at the normal disk priority (LARP_DSTORAGE_FG_PLAIN_IO)");
+        on
+    })
+}
+
 /// Totals for native pooled handles, sampled once when the title exits.
 pub fn log_low_io_priority_summary() {
     let low_io_prio_accepted = LOW_IO_PRIO_ACCEPTED.load(Ordering::Relaxed);
@@ -403,6 +421,10 @@ struct File {
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
     readers: Mutex<Vec<std::fs::File>>,
+    /// The same kind of handles with no I/O priority hint, for the reads a frame may wait on (the mip and
+    /// texture class, which also runs at normal thread priority): the hint is per handle, so these are
+    /// kept apart from `readers` (`LARP_DSTORAGE_FG_PLAIN_IO`).
+    plain_readers: Mutex<Vec<std::fs::File>>,
     /// No more handles are opened: `file` is on a drive that seeks (or one
     /// the host can't tell), or the host refused to reopen it. Reads that
     /// find `readers` empty go through `file`, one at a time as before.
@@ -425,6 +447,7 @@ impl File {
             generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
             file,
             readers: Mutex::new(Vec::new()),
+            plain_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
             nvtex: None,
@@ -458,7 +481,30 @@ impl File {
         &self,
         hint: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> Option<std::fs::File> {
-        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        self.reader_in(&self.readers, hint)
+    }
+
+    /// A handle with no priority hint, for a read a frame may wait on.
+    fn plain_reader(&self) -> Option<std::fs::File> {
+        self.reader_in(&self.plain_readers, |_| Ok(()))
+    }
+
+    /// Puts a handle back in the pool it came from.
+    fn give_back(&self, reader: std::fs::File, plain: bool) {
+        let pool = if plain {
+            &self.plain_readers
+        } else {
+            &self.readers
+        };
+        pool.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+
+    fn reader_in(
+        &self,
+        pool: &Mutex<Vec<std::fs::File>>,
+        hint: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> Option<std::fs::File> {
+        if let Some(reader) = pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
         if self.no_readers.load(Ordering::Relaxed) {
@@ -859,6 +905,8 @@ fn work(scheduler: &'static Scheduler) {
         if foreground {
             set_worker_priority(true);
         }
+        #[cfg(windows)]
+        FOREGROUND_READ.set(foreground);
         let nvtex_served = if larp_gpu::nvtex_store::is_active()
             && let Some(Destination::Buffer(ref hold)) = job.into
         {
@@ -891,6 +939,8 @@ fn work(scheduler: &'static Scheduler) {
         {
             larp_gpu::mips::landed(into, result.is_ok());
         }
+        #[cfg(windows)]
+        FOREGROUND_READ.set(false);
         #[cfg(windows)]
         if foreground {
             set_worker_priority(false);
@@ -2457,10 +2507,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = request.file_source().ok_or(E_INVALIDARG)?;
     // SAFETY: a file object held by this request.
     let state = &unsafe { &*file }.state;
-    let reader = state.reader();
+    let plain = FOREGROUND_READ.get() && plain_foreground_io();
+    let reader = if plain { state.plain_reader() } else { state.reader() };
     let read = read_exact_at(reader.as_ref().unwrap_or(&state.file), out, request.offset);
     if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        state.give_back(reader, plain);
     }
     read.map_err(|(done, hr)| fail_with_read(request, hr, "reading file source", Some(done)))
 }
@@ -2849,6 +2900,33 @@ mod queue_tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn a_foreground_read_takes_a_handle_with_no_hint_from_a_pool_of_its_own() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-plain-{}", std::process::id()));
+        std::fs::write(&path, b"abcdef").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let hinted_calls = std::cell::Cell::new(0);
+        let background = state
+            .reader_with_hint(|_| {
+                hinted_calls.set(hinted_calls.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        let plain = state.plain_reader().unwrap();
+        assert_eq!(hinted_calls.get(), 1, "the plain handle is never hinted");
+        assert_ne!(background.as_raw_handle(), plain.as_raw_handle());
+        let (a, b) = (background.as_raw_handle(), plain.as_raw_handle());
+        state.give_back(background, false);
+        state.give_back(plain, true);
+        // Each comes back from its own pool.
+        assert_eq!(state.plain_reader().unwrap().as_raw_handle(), b);
+        let again = state.reader_with_hint(|_| panic!("pooled twice")).unwrap();
+        assert_eq!(again.as_raw_handle(), a);
+        // Every handle on it closed first: Windows removes no file that is open.
+        drop((again, state));
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// Workers reading one file at once each read through a handle of
     /// their own, which is kept for the next read.
     #[test]
@@ -2860,6 +2938,7 @@ mod queue_tests {
             generation: 0,
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
+            plain_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
             nvtex: None,
@@ -2943,6 +3022,7 @@ mod queue_tests {
             generation: 0,
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
+            plain_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
             nvtex: None,

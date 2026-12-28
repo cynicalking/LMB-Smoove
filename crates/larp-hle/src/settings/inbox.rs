@@ -543,7 +543,10 @@ pub(crate) fn resolve_key(raw: &str) -> ResolvedKey {
         }
         return REGISTRY
             .iter()
-            .find(|def| def.section.eq_ignore_ascii_case(section) && def.key.eq_ignore_ascii_case(key))
+            .find(|def| {
+                // (A section may have a point in its own name: `graphics.game.renodx_ui_nits`.)
+                trimmed.rsplit_once('.').is_some_and(|(section, key)| def.section.eq_ignore_ascii_case(section) && def.key.eq_ignore_ascii_case(key))
+            })
             .map_or(ResolvedKey::Unknown, ResolvedKey::Registry);
     }
 
@@ -1245,7 +1248,7 @@ fn normalize_registry_value(def: &SettingDef, raw: &str) -> String {
             "auto" => "default".to_owned(),
             other => other.to_owned(),
         },
-        CoreId::HdrTonemap if t.eq_ignore_ascii_case("game") => "vanilla".to_owned(),
+        CoreId::HdrTonemap => larp_gpu::renodx::token(t).map_or_else(|| t.to_ascii_lowercase(), str::to_owned),
         CoreId::PerfOverlay => match t.to_ascii_lowercase().as_str() {
             "compact" | "small" => "mini".to_owned(),
             "expanded" => "medium".to_owned(),
@@ -1326,7 +1329,7 @@ fn persist_canonical_entry(
     })
     .map_err(|e| format!("failed to persist {section}.{key}: {e}"))?;
     if let Some(s) = state {
-        s.store.canon_doc = std::cell::OnceCell::new();
+        overlay::forget_canon(s);
     }
     Ok(())
 }
@@ -1355,7 +1358,7 @@ fn apply_preset_command(raw: &str, persist: bool, state: Option<&mut State>) -> 
         return SettingResult::bad("preset", raw, format!("failed to persist preset: {err}"));
     }
     if let Some(s) = state {
-        s.store.canon_doc = std::cell::OnceCell::new();
+        overlay::forget_canon(s);
         s.store.template = None;
     }
     SettingResult::start("preset", raw, Some(preset.name.clone()))
@@ -1863,7 +1866,7 @@ fn apply_live_or_reset_setting(
                 return SettingResult::bad(key, raw, err);
             }
             if !overlay::vignette_live() {
-                let cur = bool_str(larp_gpu::tonemap::vignette_strength() > 0.0);
+                let cur = bool_str(larp_gpu::vignette::shown());
                 return SettingResult::start(key, raw, Some(cur));
             }
             let on = match parse_bool_checked(&lower, key, raw) {
@@ -1871,7 +1874,7 @@ fn apply_live_or_reset_setting(
                 Err(res) => return res,
             };
             let kept = if on { "1" } else { "0" };
-            larp_gpu::tonemap::set_vignette_off(!on);
+            larp_gpu::vignette::set_off(!on);
             if let Err(err) = apply_kept_cache_and_persist(s, "vignette", kept, persist) {
                 return SettingResult::bad(key, raw, err);
             }
@@ -1986,16 +1989,9 @@ fn apply_live_or_reset_setting(
             SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
         }
         CoreId::HdrTonemap => {
-            let engine_tok = if lower == "vanilla" { "game" } else { lower.as_str() };
-            match apply_opt_setting(s, def, "hdr_tonemap", Some(engine_tok), persist) {
-                Ok((ApplyStatus::Start, eff)) => {
-                    let out = eff.map(|e| if e == "game" { "vanilla".to_owned() } else { e });
-                    SettingResult::start(key, raw, out)
-                }
-                Ok((status, eff)) => {
-                    let out = eff.map(|e| if e == "game" { "vanilla".to_owned() } else { e });
-                    SettingResult::ok(key, raw, status, out.or(Some(lower)))
-                }
+            match apply_opt_setting(s, def, "hdr_tonemap", Some(&lower), persist) {
+                Ok((ApplyStatus::Start, eff)) => SettingResult::start(key, raw, eff),
+                Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or(Some(lower))),
                 Err(err) => SettingResult::bad(key, raw, err),
             }
         }
@@ -2062,24 +2058,6 @@ fn apply_live_or_reset_setting(
                 }
                 SettingResult::ok(key, raw, ApplyStatus::Now, Some(tok))
             }
-        }
-        CoreId::HdrBrightness => {
-            if let Err(err) = check_ui_lock(s, UiSettingId::HdrBrightness, def) {
-                return SettingResult::bad(key, raw, err);
-            }
-            let Some(idx) = overlay::brightness_index(&lower) else {
-                return SettingResult::bad(key, raw, format!("invalid hdr_brightness: {raw:?}"));
-            };
-            let kept = overlay::HDR_BRIGHTNESS_STEPS[idx];
-            let parsed: f32 = match kept.parse() {
-                Ok(v) => v,
-                Err(_) => return SettingResult::bad(key, raw, format!("invalid hdr_brightness: {raw:?}")),
-            };
-            larp_gpu::tonemap::set_brightness(parsed);
-            if let Err(err) = apply_kept_cache_and_persist(s, "hdr_brightness", kept, persist) {
-                return SettingResult::bad(key, raw, err);
-            }
-            SettingResult::ok(key, raw, ApplyStatus::Now, Some(format_clean_float(f64::from(parsed))))
         }
         CoreId::KbmEnabled => {
             if let Err(err) = check_ui_lock(s, UiSettingId::KbmEnabled, def) {
@@ -2551,10 +2529,10 @@ bad_line_without_equals
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 107);
-        assert_eq!(live_count, 36);
+        assert_eq!(REGISTRY.len(), 151);
+        assert_eq!(live_count, 54);
         assert_eq!(reset_count, 10);
-        assert_eq!(restart_count, 61);
+        assert_eq!(restart_count, 87);
 
         for def in REGISTRY {
             let full = format!("{}.{}", def.section, def.key);
@@ -2864,7 +2842,6 @@ bad_line_without_equals
             graphics.depth_of_field = off
             graphics.rain_fix = off
             display.vsync = on
-            display.hdr_brightness = 1.25
             ui.perf_overlay = medium
             ui.panel_corner = bottom-left
             ui.shader_toast = off
@@ -2958,7 +2935,7 @@ bad_line_without_equals
             display.hdr_peak_nits = 813
             display.hdr_paper_white = 250
             display.hdr_paper_white = 475
-            display.hdr_tonemap = renodrt
+            display.hdr_tonemap = psychov
             controls.first_person = on
             controls.first_person_fov = 95
             graphics.motion_blur_scale = 0.5
@@ -3263,7 +3240,7 @@ bad_line_without_equals
         let after_rr = larp_settings_core::toml::LmbDoc::parse(&std::fs::read_to_string(&lmb).unwrap());
         assert_eq!(after_rr.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
 
-        // 3. @persist = true: PS5 Pro enables Beer RR, clears leaked LOD scale,
+        // 3. @persist = true: PS5 Pro takes the console's settings, clears leaked LOD scale,
         //    and preserves the user's frame rate cap.
         let p2 = parse_batch("@persist = true\npreset = ps5_pro\n");
         let (r2, _) = apply_batch(&p2, Some(&mut s));
@@ -3271,8 +3248,9 @@ bad_line_without_equals
         assert_eq!(r2[0].effective.as_deref(), Some("ps5_pro"));
         let after_preset = larp_settings_core::toml::LmbDoc::parse(&std::fs::read_to_string(&lmb).unwrap());
         assert_eq!(after_preset.get("graphics", "lod_scale"), None, "preset must clear leaked lod_scale");
-        assert_eq!(after_preset.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
-        assert_eq!(after_preset.get("graphics", "rt_ultra").and_then(LmbValue::as_str), Some("crisp"));
+        assert_eq!(after_preset.get("graphics", "rr_raw"), None, "the console has no raw reflections");
+        assert_eq!(after_preset.get("graphics", "rt_ultra").and_then(LmbValue::as_str), Some("off"));
+        assert_eq!(after_preset.get("smoove", "sun_rays").and_then(LmbValue::as_str), Some("off"));
         assert_eq!(after_preset.get("graphics", "rr_rt_blend").and_then(LmbValue::as_str), Some("off"));
         assert_eq!(
             after_preset.get("meta", "profile").and_then(LmbValue::as_str),

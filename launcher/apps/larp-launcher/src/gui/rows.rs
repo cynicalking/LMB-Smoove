@@ -1,42 +1,84 @@
 use larp_settings::lmb_config::LmbConfig;
 use larp_settings_core::{
+    guide::{self, GUIDE, Guide, State},
     pipeline::FgBackend,
-    registry::{self, BlockKind, RAW_BLOCK_REGISTRY, REGISTRY, SearchHit, SettingId, Tab, When},
+    registry::{self, BlockKind, RAW_BLOCK_REGISTRY, REGISTRY, SearchHit, SettingId, When},
     toml::{LmbDoc, LmbValue, parse_tolerant_bool},
 };
 use std::sync::LazyLock;
 
+/// A page of settings; which setting stands where, and in what order, is `larp_settings_core::guide`'s.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Section {
     Core,
+    Shadows,
+    Lighting,
+    World,
+    Effects,
     Display,
+    Engine,
     Controls,
     Overlay,
-    Advanced,
-    PreLaunch,
-    Raw,
+    Game,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Core,
+        Self::Shadows,
+        Self::Lighting,
+        Self::World,
+        Self::Effects,
         Self::Display,
+        Self::Engine,
         Self::Controls,
         Self::Overlay,
-        Self::Advanced,
-        Self::PreLaunch,
-        Self::Raw,
+        Self::Game,
     ];
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Core => "Graphics",
+            Self::Core => "Upscaling & frames",
+            Self::Shadows => "Shadows",
+            Self::Lighting => "Light & reflections",
+            Self::World => "World detail",
+            Self::Effects => "Effects",
             Self::Display => "Display & HDR",
+            Self::Engine => "Advanced engine",
             Self::Controls => "Controls",
-            Self::Overlay => "Overlay & HUD",
-            Self::Advanced => "Experimental",
-            Self::PreLaunch => "Pre-Launch",
-            Self::Raw => "Raw Engine Tweaks",
+            Self::Overlay => "Overlay & menus",
+            Self::Game => "Game & sound",
+        }
+    }
+
+    /// One line under the page's title.
+    pub(crate) fn about(self) -> &'static str {
+        match self {
+            Self::Core => "How the picture is built and how many frames you see.",
+            Self::Shadows => "Ray-traced shadows of the sun and of lamps, and the shadow maps without them.",
+            Self::Lighting => "Bounced light, direct light and mirrors.",
+            Self::World => "How far trees, buildings and textures keep their detail.",
+            Self::Effects => "Fog, water, surfaces, hair and the camera's own effects.",
+            Self::Display => "Screen, HDR and Musa's RenoDX picture.",
+            Self::Engine => "The engine's own fine controls. Watch for the labels.",
+            Self::Controls => "Mouse, keys, first person and the DualSense.",
+            Self::Overlay => "The frame rate panel, notices and trophies.",
+            Self::Game => "Start, add-ons, sound, memory and shaders.",
+        }
+    }
+
+    fn of(page: guide::Page) -> Self {
+        match page {
+            guide::Page::Upscaling => Self::Core,
+            guide::Page::Shadows => Self::Shadows,
+            guide::Page::Lighting => Self::Lighting,
+            guide::Page::World => Self::World,
+            guide::Page::Effects => Self::Effects,
+            guide::Page::Display => Self::Display,
+            guide::Page::Engine => Self::Engine,
+            guide::Page::Controls => Self::Controls,
+            guide::Page::Overlay => Self::Overlay,
+            guide::Page::Game => Self::Game,
         }
     }
 }
@@ -61,77 +103,37 @@ pub(crate) struct Row {
     pub source: SearchHit,
     pub key: &'static str,
     pub title: &'static str,
+    pub guide: &'static Guide,
     pub about: &'static str,
     pub help: &'static str,
     pub section: Section,
     pub kind: Kind,
 }
 
+/// Every setting, in the guide's order.
 pub(crate) static ROWS: LazyLock<Vec<Row>> = LazyLock::new(|| {
-    let mut rows: Vec<Row> = REGISTRY
+    GUIDE
         .iter()
-        .map(SearchHit::Setting)
-        .chain(RAW_BLOCK_REGISTRY.iter().map(SearchHit::RawBlock))
-        .map(Row::new)
-        .collect();
-    place_after(&mut rows, "rr_raw", "ray_reconstruction");
-    place_after(&mut rows, "fg_camera", "fg_multiplier");
-    rows
+        .filter_map(|guide| {
+            let source = REGISTRY
+                .iter()
+                .find(|def| def.key == guide.key)
+                .map(SearchHit::Setting)
+                .or_else(|| {
+                    RAW_BLOCK_REGISTRY
+                        .iter()
+                        .find(|raw| raw.key == guide.key)
+                        .map(SearchHit::RawBlock)
+                })?;
+            Some(Row::new(source, guide))
+        })
+        .collect()
 });
 
-fn place_after(rows: &mut Vec<Row>, key: &str, neighbour: &str) {
-    let Some(from) = rows.iter().position(|row| row.key == key) else {
-        return;
-    };
-    let row = rows.remove(from);
-    let at = rows
-        .iter()
-        .position(|row| row.key == neighbour)
-        .map_or(from, |i| i + 1);
-    rows.insert(at, row);
-}
-
-fn about(key: &str) -> &'static str {
-    match key {
-        "fg_backend" => {
-            "Auto picks for you: Streamline (Skodar) on RTX 40/50 with DLSS (RTX 20/30 too once the MFG Unlocker is installed), XeSS when XeSS is the upscaler, and FSR on AMD, Intel and everything else. Streamline (Skodar) is NVIDIA DLSS frame generation with multi-frame. DLSS NGX is the older NVIDIA path, 2x only. MVFG is the engine's own generator, 2x to 6x on any GPU. FSR runs on any GPU at 2x. XeSS reaches 4x on Intel Arc."
-        }
-        "fg_multiplier" => {
-            "How many frames are shown for each rendered frame. 2x works on every backend. 3x and up need Streamline (Skodar) on RTX 50 (or the MFG Unlocker on RTX 40), MVFG, or XeSS on Intel Arc. On RTX 20/30, Streamline (Skodar) needs the MFG Unlocker in bin/mfg even at 2x; without it Auto uses FSR."
-        }
-        "ray_reconstruction" => {
-            "DLSS Ray Reconstruction cleans up ray-traced lighting and reflections with NVIDIA's AI denoiser. Needs an RTX GPU and DLSS as the upscaler."
-        }
-        "rr_raw" => {
-            "Sharper, cleaner ray-traced reflections: raw reflection rays go straight to DLSS Ray Reconstruction. Needs an NVIDIA RTX GPU; on AMD, Intel and GTX cards it stays inactive, also inside the PS5 Pro and High-End PC presets that ship with it. One click wires the whole combo: DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections, with the legacy RR blend switched off. Turning it off leaves the rest alone."
-        }
-        "fg_camera" => {
-            "Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera."
-        }
-        "ds_ps5_feel" => {
-            "Uses PS5 engine and shake tuning on PlayStation DualSense controllers only. Auto leaves Xbox controllers on stock Xbox rumble."
-        }
-        "rt_gi_ultra" => {
-            "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
-        }
-        _ => "",
-    }
-}
-
 impl Row {
-    fn new(source: SearchHit) -> Self {
-        let (section, kind, when) = match source {
+    fn new(source: SearchHit, guide: &'static Guide) -> Self {
+        let (kind, when) = match source {
             SearchHit::Setting(def) => {
-                let section = match def.tab {
-                    Tab::Graphics if def.id == SettingId::StreamBudget => Section::PreLaunch,
-                    Tab::Graphics => Section::Core,
-                    Tab::Experimental if def.id == SettingId::RrRaw => Section::Core,
-                    Tab::DisplayHdr => Section::Display,
-                    Tab::Controls => Section::Controls,
-                    Tab::OverlayHud => Section::Overlay,
-                    Tab::Experimental => Section::Advanced,
-                    Tab::PreLaunch => Section::PreLaunch,
-                };
                 let kind = match (def.id, def.kind) {
                     (SettingId::Monitor, _) => Kind::Monitor,
                     (SettingId::GraphicsPreset, _) => Kind::Preset,
@@ -161,9 +163,9 @@ impl Row {
                     (_, registry::Kind::Text) => Kind::Text,
                     _ => Kind::Choice,
                 };
-                (section, kind, def.when)
+                (kind, def.when)
             }
-            SearchHit::RawBlock(raw) => (Section::Raw, Kind::Choice, raw.when),
+            SearchHit::RawBlock(raw) => (Kind::Choice, raw.when),
         };
         let help = match when {
             When::Live => "Can be changed in F10 during play.",
@@ -174,15 +176,37 @@ impl Row {
             source,
             key: source.key(),
             title: source.label(),
-            about: about(source.key()),
+            guide,
+            about: guide.about,
             help,
-            section,
+            section: Section::of(guide.page),
             kind,
         }
     }
 
+    /// Rows that show: not what LMB retired, and not what nothing in the game reads.
     pub(crate) fn listed(self) -> bool {
-        self.key != "rr_rt_blend"
+        self.key != "rr_rt_blend" && self.guide.state != State::NoEffect
+    }
+
+    /// Whether every word of `query` is somewhere in the row's names and its short text.
+    pub(crate) fn found(self, query: &str) -> bool {
+        let query = query
+            .trim()
+            .trim_start_matches('/')
+            .replace(['_', '-'], " ")
+            .to_lowercase();
+        let (section, key) = self.location();
+        let text = format!(
+            "{} {key} {section} {} {} {}",
+            self.title,
+            self.guide.group,
+            self.guide.short,
+            self.section.title()
+        )
+        .replace(['_', '-'], " ")
+        .to_lowercase();
+        query.split_whitespace().all(|term| text.contains(term))
     }
 
     pub(crate) fn grants_addon(self) -> bool {
@@ -272,6 +296,11 @@ impl Row {
                 _ => raw.into(), // The shared migration normalizes the on-disk type.
             };
             doc.set(section, key, value);
+            // How far trees stay detailed counts only at the engine's Ultra; the game's own at its Medium.
+            if key == "tree_detail" {
+                let level = if raw == "0" { "medium" } else { "ultra" };
+                doc.set("raw_block", "tree_quality", level);
+            }
         });
     }
 
@@ -298,7 +327,53 @@ impl Row {
             .collect()
     }
 
+    /// What LMB Smoove's own settings call their values.
+    fn own_label(self, raw: &str) -> Option<String> {
+        Some(match (self.key, raw) {
+            ("tree_reach" | "real_houses" | "textures_finer", "1") => "1× (the game's)".into(),
+            ("tree_reach" | "real_houses" | "textures_finer", n) => format!("{n}×"),
+            ("tree_detail", "0") => "The game's".into(),
+            ("tree_detail", n) => format!("{n}× as far"),
+            ("texture_ask", "0") => "The game's".into(),
+            ("texture_ask" | "light_shadows_reach", n) => format!("{n} m"),
+            ("texture_hold", "0") => "The game's (0.5 s)".into(),
+            ("texture_hold", n) => match n.parse::<u32>() {
+                Ok(ms) => format!("{} s", ms / 1000),
+                Err(_) => n.into(),
+            },
+            ("sun_rays", "off") => "Console (half rate)".into(),
+            ("sun_rays", "1") => "1 ray".into(),
+            ("sun_rays", n) => format!("{n} rays"),
+            ("lamp_rays", "auto") => "Auto".into(),
+            ("lamp_rays", "on") => "Every pixel".into(),
+            ("lamp_rays", "off") => "Console (game's rate)".into(),
+            ("light_shadows", "off") => "Off (as in the game)".into(),
+            ("rt_smallest", "off") => "The game's".into(),
+            ("rt_smallest", n) => format!("{n}°"),
+            ("csm_res", "off") => "2048 (the game's)".into(),
+            ("gi_history", "short") => "Short".into(),
+            ("gi_history", "title") => "Longest (the game's)".into(),
+            ("rt_positions_mb" | "stream_budget" | "card_budget", n) if n != "0" => {
+                format!("{n} MB")
+            }
+            ("stream_budget" | "card_budget", _) => "The game decides".into(),
+            ("sound_sphere", "on") => "16 speakers".into(),
+            ("sound_sphere", "7.1.4") => "7.1.4 (12 speakers)".into(),
+            ("sound_sphere", "off") => "Stereo".into(),
+            ("sound_tone", "dtsx") => "On (measured)".into(),
+            ("sound_tone", "0.5") => "Half".into(),
+            ("sound_tone", "1.5") => "Stronger".into(),
+            ("renodx_gamut", "auto") => "Your screen's".into(),
+            ("renodx_gamut", "dci_p3") => "DCI-P3".into(),
+            ("renodx_gamut", "bt2020") => "BT.2020".into(),
+            _ => return None,
+        })
+    }
+
     pub(crate) fn label(self, raw: &str) -> String {
+        if let Some(own) = self.own_label(raw) {
+            return own;
+        }
         if let Kind::Slider { unit, .. } = self.kind {
             return match (self.key, raw, unit) {
                 ("first_person_fov", "0", _) => "Default".into(),
@@ -308,24 +383,21 @@ impl Row {
                 _ => format!("{raw} {unit}"),
             };
         }
-        if self.key == "hdr_brightness"
-            && let Ok(value) = raw.parse::<f64>()
-        {
-            return format!("{value:.2}×");
-        }
         if self.key == "fg_backend"
             && let Some(backend) = FgBackend::from_token(raw)
         {
             return backend.label().into();
         }
         match raw {
-            "vanilla" | "game" if self.key == "hdr_tonemap" => "Vanilla (Game)".into(),
+            "off" if self.key == "hdr_tonemap" => "Off (Game, no RenoDX)".into(),
+            "vanilla" if self.key == "hdr_tonemap" => "Vanilla (Game)".into(),
+            "vanilla_plus" => "Vanilla+".into(),
+            "photopic_drt" => "PhotopicDRT (Default)".into(),
+            "sdr" if self.key == "hdr_tonemap" => "SDR in HDR".into(),
             "projection" if self.key == "fg_camera" => "Projection (Default)".into(),
             "synced" if self.key == "fg_camera" => "Synced (GPU)".into(),
             "real" if self.key == "fg_camera" => "Real (CPU)".into(),
-            "renodrt" => "RenoDRT".into(),
-            "renodx" => "RenoDX".into(),
-            "psychov" => "PsychoV".into(),
+            "psychov" => "PsychoV-37".into(),
             "frame_warp" => "Frame Warp (Exp.)".into(),
             "dlss" => "DLSS".into(),
             "fsr" => "FSR".into(),

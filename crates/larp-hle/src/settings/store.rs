@@ -15,12 +15,20 @@ pub(super) struct Store {
     pub(super) edited: BTreeSet<&'static str>,
     pub(super) ephemeral_opts: BTreeSet<&'static str>,
     values: Option<BTreeMap<String, String>>,
+    /// Whether `values` is only what the file held, read once for many rows (`read_values_once`).
+    values_read: bool,
     pub(super) preset: Option<super::overlay::Preset>,
     pub(super) canon_doc: std::cell::OnceCell<larp_settings_core::toml::LmbDoc>,
+    /// The preset `canon_doc` amounts to; forgotten with it (`overlay::forget_canon`).
+    pub(super) canon_preset: std::cell::OnceCell<u16>,
     pub(super) canon_edits: BTreeMap<usize, u16>,
     pub(super) templates: std::cell::OnceCell<Vec<larp_settings_core::presets::Preset>>,
     pub(super) template: Option<u16>,
     pub(super) raw_tweaks: bool,
+    /// The raw engine fields the menu changed while the title runs, and to what (`None`: the title's
+    /// own value). They stand over the file's at every apply ([`super::boot::boot_raw_stamps`] keeps
+    /// what the file held at the start).
+    pub(super) raw_live: BTreeMap<&'static str, Option<f64>>,
 }
 
 impl Store {
@@ -37,9 +45,10 @@ impl Store {
     }
 }
 
-/// Whether the menu is shown (the map's mouse stays out of the way while it is).
+/// Whether the menu is shown, or another module's panel over the settings (the map's mouse stays out of
+/// the way while it is).
 pub fn is_open() -> bool {
-    larp_gpu::overlay::ingame::is_open()
+    larp_gpu::overlay::ingame::is_open() || super::panel::is_open()
 }
 
 /// F7 held at this poll; a fresh press switches `first_person`.
@@ -92,6 +101,19 @@ pub(super) fn set_cached_value(s: &mut State, key: &str, to: Option<&str>) {
         None => v.remove(key),
     };
     s.store.values = Some(v);
+    s.store.values_read = false;
+}
+
+/// Reads the file's values once for all the rows about to be shown, instead of once for each; `again`
+/// takes them from the file anew, unless a change is held.
+pub(super) fn read_values_once(s: &mut State, again: bool) {
+    if again && std::mem::take(&mut s.store.values_read) {
+        s.store.values = None;
+    }
+    if s.store.values.is_none() {
+        s.store.values = Some(values(s));
+        s.store.values_read = true;
+    }
 }
 
 pub(super) fn write_value(s: &mut State, key: &str, to: Option<&str>) -> std::io::Result<()> {

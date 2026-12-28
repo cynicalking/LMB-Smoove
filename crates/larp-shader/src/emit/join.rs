@@ -4,14 +4,16 @@
 //!
 //! This is how a title program gets code of ours in the middle of it without a replacement
 //! shader: the program is translated on the player's PC from the player's copy, and only our
-//! function (compiled from `shaders/hdr/join.hlsl`, no line of which is the title's) is shipped.
+//! function (compiled from `shaders/footage`, no line of which is the title's) is shipped.
 //!
-//! The function is compiled as the body of a probe pixel shader (`shaders/hdr/join_probe.hlsl`)
+//! The function is compiled as the body of a probe pixel shader (`shaders/footage/*_probe.hlsl`)
 //! whose inputs are the parameters: `loadInput` of input signature element n is parameter n,
-//! `storeOutput` is the result, and its three resources are the texture, the sampler and the
-//! constants the caller hands over. The text is `join/hdr_join.ll` (made by
-//! `tools/build-hdr-join.ps1`); it is data, read here, and part of the cache key of the
-//! programs it is joined into (`by_hash::rules_for`).
+//! `storeOutput` is the result, and its one resource is the layer's constants. The texts
+//! `join/*.ll` are data, read here, and part of the cache key of the programs they are joined
+//! into (`by_hash::rules_for`).
+//!
+//! LMB's own, from before the RenoDX mod replaced its tone mappers, as Musa Haji's LMB build has it
+//! (`larp-more-better-0.8.1-renodx.4`), without the textures and buffers the footage does not read.
 //!
 //! What is read of LLVM's text: `call` of `dx.op.*`, `fadd fsub fmul fdiv`, `add and or xor`,
 //! `fcmp`, `icmp`, `select`, `bitcast`, `fptosi fptoui sitofp uitofp zext`, `extractvalue`,
@@ -23,16 +25,16 @@ use crate::det::HashMap;
 use super::bitcode::{Attr, Bin, Cast, Term, Ty, V, pred};
 use super::shader::Shader;
 
-/// The HDR tone mapping's function (`shaders/hdr/join.hlsl`, `larp_hdr_join`).
-pub(super) const HDR: &str = include_str!("join/hdr_join.ll");
+/// The footage blend (`shaders/footage/footage_join.hlsl`, `larp_footage_join`).
+pub(super) const FOOTAGE: &str = include_str!("join/hdr_footage_join.ll");
+/// Linear BT.2020 footage to SDR's values (`shaders/footage/footage_ictcp_probe.hlsl`).
+pub(super) const FOOTAGE_ICTCP: &str = include_str!("join/hdr_footage_ictcp.ll");
 
 /// What the function is called with: the program's values.
 pub(super) struct Args {
     /// Input signature element -> its components (f32, or i32 for an integer parameter).
     pub inputs: Vec<Vec<V>>,
-    /// The texture (resource class 0), the sampler (class 3) and the constants (class 2).
-    pub texture: V,
-    pub sampler: V,
+    /// The layer constants CBV (class 2, space 50, reg 13).
     pub constants: V,
 }
 
@@ -200,9 +202,13 @@ fn parse_line(text: &str) -> Result<Option<Line>, String> {
         }
         "fadd" | "fsub" | "fmul" | "fdiv" | "add" | "sub" | "mul" | "and" | "or" | "xor"
         | "shl" | "lshr" => {
-            let rest = ["fast ", "nsw ", "nuw "]
+            let mut rest = rest;
+            while let Some(next) = ["fast ", "nsw ", "nuw "]
                 .iter()
-                .fold(rest, |r, f| r.strip_prefix(f).unwrap_or(r));
+                .find_map(|f| rest.strip_prefix(f))
+            {
+                rest = next;
+            }
             let (ty, ops) = rest
                 .split_once(' ')
                 .ok_or_else(|| format!("not an operation: {t:?}"))?;
@@ -548,8 +554,6 @@ pub(super) fn emit(
                                 .copied()
                                 .ok_or("unknown join resource range")?;
                             let h = match (resource, index, int(a.get(4))?) {
-                                ((0, 0, 0), 0, 0) => args.texture,
-                                ((3, 0, 0), 0, 0) => args.sampler,
                                 ((2, 50, 13), 13, 0) => args.constants,
                                 _ => {
                                     return Err(format!(
@@ -604,7 +608,6 @@ pub(super) fn emit(
                                 "unary.f32" | "binary.f32" | "tertiary.f32" | "dot2.f32"
                                 | "dot3.f32" | "dot4.f32" => (s.t.f32, Attr::ReadNone),
                                 "isSpecialFloat.f32" => (s.t.i1, Attr::ReadNone),
-                                "sampleLevel.f32" => (s.t.res_ret, Attr::ReadOnly),
                                 other => return Err(format!("dx.op.{other} in the join")),
                             };
                             let mut vs = Vec::with_capacity(a.len() - 1);
@@ -651,95 +654,54 @@ pub(super) fn emit(
     Ok((exit, out))
 }
 
-pub(super) fn or_lut(joined: Result<Vec<V>, String>, lut: &[V], hash: u64) -> Vec<V> {
-    joined.unwrap_or_else(|why| {
-        eprintln!("HDR-JOIN {hash:016x}: not joined: {why}");
-        lut.to_vec()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The HDR function's text is read whole: every line is one the join makes.
+    /// The texts are read whole: every line is one the join makes.
     #[test]
-    fn the_hdr_function_is_read() {
-        let blocks = parse(HDR).unwrap();
-        assert!(blocks.len() > 100, "{} blocks", blocks.len());
-        assert_eq!(
-            order(&blocks).unwrap().len(),
-            blocks.len(),
-            "every block is reached from the entry"
-        );
-        let rets = blocks
-            .iter()
-            .flat_map(|b| &b.1)
-            .filter(|l| matches!(l, Line::Ret))
-            .count();
-        assert_eq!(rets, 1);
+    fn the_functions_are_read() {
+        for (name, text) in [("FOOTAGE", FOOTAGE), ("FOOTAGE_ICTCP", FOOTAGE_ICTCP)] {
+            let blocks = parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(order(&blocks).unwrap().len(), blocks.len(), "{name}: every block is reached from the entry");
+            let ends = blocks.iter().flat_map(|b| &b.1).filter(|l| matches!(l, Line::Ret)).count();
+            assert_eq!(ends, 1, "{name}: one return");
+        }
     }
 
     #[test]
-    fn an_unknown_binding_leaves_the_caller_open_and_keeps_the_lut() {
+    fn an_unknown_binding_leaves_the_caller_open() {
         let mut s = Shader::new(true);
         let block = s.m.new_block();
-        let handle = s.m.undef(s.t.handle);
-        let args = Args {
-            inputs: Vec::new(),
-            texture: handle,
-            sampler: handle,
-            constants: handle,
-        };
+        let args = Args { inputs: Vec::new(), constants: s.m.undef(s.t.handle) };
         let body = "; extra texture f32 3d T0 t17,space2 1\n\
                     define void @main() {\n\
                     %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 0, i32 17, i1 false)\n\
                     ret void\n}";
         let result = emit(&mut s, block, body, &args);
-        assert!(result.as_ref().unwrap_err().contains("(0, 2, 17)"));
+        assert!(result.unwrap_err().contains("(0, 2, 17)"));
         assert!(s.m.term(block).is_none());
-        let lut = [s.m.i32(1), s.m.i32(2), s.m.i32(3)];
-        assert_eq!(or_lut(result.map(|(_, out)| out), &lut, 0), lut);
     }
 
-    /// Replayed into a module: one exit, three result columns and the alpha the probe writes.
+    /// Replayed into a module: one exit, and the four columns the probe writes.
     #[test]
-    fn the_hdr_function_is_emitted() {
-        let mut s = Shader::new(true);
-        let block = s.m.new_block();
+    fn the_functions_are_emitted() {
         let f = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
-        let inputs = vec![
-            vec![f(&mut s, 0.5), f(&mut s, 0.5)],
-            vec![f(&mut s, 1.0), f(&mut s, 2.0), f(&mut s, 3.0)],
-            vec![f(&mut s, 1.0), f(&mut s, 2.0), f(&mut s, 3.0)],
-            vec![f(&mut s, 0.1), f(&mut s, 0.2), f(&mut s, 0.3)],
-            vec![f(&mut s, 1.0), f(&mut s, 0.0)],
-            vec![s.m.i32(1)],
-        ];
-        let handle = s.t.handle;
-        let (texture, sampler, constants) =
-            (s.m.undef(handle), s.m.undef(handle), s.m.undef(handle));
-        let (exit, out) = emit(
-            &mut s,
-            block,
-            HDR,
-            &Args {
-                inputs,
-                texture,
-                sampler,
-                constants,
-            },
-        )
-        .unwrap();
-        assert_ne!(exit, block);
-        assert_eq!(out.len(), 4);
-        assert!(
-            s.m.term(block).is_some(),
-            "the caller's block ends in the function's first branch"
-        );
-        assert!(
-            s.m.term(exit).is_none(),
-            "the caller goes on in the exit block"
-        );
+        for (text, footage) in [(FOOTAGE, true), (FOOTAGE_ICTCP, false)] {
+            let mut s = Shader::new(true);
+            let block = s.m.new_block();
+            let mut inputs = vec![vec![f(&mut s, 0.2), f(&mut s, 0.5), f(&mut s, 0.8)]];
+            if footage {
+                inputs.push(vec![f(&mut s, 100.0), f(&mut s, 120.0), f(&mut s, 140.0)]);
+                inputs.push(vec![f(&mut s, 0.5)]);
+                inputs.push(vec![s.m.i32(13)]);
+            }
+            let constants = s.m.undef(s.t.handle);
+            let (exit, out) = emit(&mut s, block, text, &Args { inputs, constants }).unwrap();
+            assert_ne!(exit, block);
+            assert_eq!(out.len(), 4);
+            assert!(s.m.term(block).is_some(), "the caller's block ends in the function's first branch");
+            assert!(s.m.term(exit).is_none(), "the caller goes on in the exit block");
+        }
     }
 }

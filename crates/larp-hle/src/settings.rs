@@ -29,17 +29,21 @@ pub mod inbox;
 pub mod lmb_config;
 mod layout;
 mod overlay;
+pub mod panel;
 mod store;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use store::{first_person_key, is_open};
-pub use overlay::{OverlaySettings, overlay_boot};
+pub use overlay::{
+    OverlaySettings, csm_lambda, local_bubble_scale, overlay_boot, set_csm_lambda,
+    set_local_bubble_scale,
+};
 
 pub(crate) fn overlay_ready() -> bool {
     state().is_some()
@@ -265,6 +269,19 @@ fn rt_local_booted_off() -> bool {
     RT_LOCAL_BOOT.load(Ordering::Relaxed) == 1
 }
 
+/// Whether this run starts with the lamps' shadows ray traced (`rt_local_shadows` above Low, the title's
+/// own): the title sizes them when it starts, so a change waits for the next. Known once the settings are
+/// loaded.
+pub fn lamps_ray_traced_at_start() -> bool {
+    const KEY: &str = "rt_local_shadows";
+    if env_flag_off(std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").ok().as_deref()) {
+        return false;
+    }
+    let raw = boot::boot_raw_stamps().iter().find(|stamp| stamp.key == KEY).map(|stamp| stamp.value);
+    let saved = || state().as_ref()?.opts.iter().find(|o| o.def.key == KEY)?.written();
+    raw.or_else(saved).is_some_and(|level| level > 0.0)
+}
+
 /// Whether the title's own TAA pass stays on while DLSS/FSR upscales (default ON to preserve
 /// camera jitter). `LARP_BYPASS_GAME_TAA=1` or `LARP_KEEP_GAME_TAA=0` disables it.
 fn parse_keep_game_taa(bypass: Option<&str>, keep: Option<&str>) -> bool {
@@ -363,7 +380,7 @@ fn clamp_ultra_setting(
     if !sun_free && key == "rt_directional_shadows" && written.or(title).is_some_and(|v| v > 0.0) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            println!("settings       rt_directional_shadows held at Low: above it hair glows in sunlight (LARP_RT_SUN_ABOVE_LOW=1 lets it run)");
+            println!("settings       rt_directional_shadows held at Low (LARP_RT_SUN_ABOVE_LOW=0)");
         });
         return Some(0.0);
     }
@@ -413,7 +430,7 @@ fn clamp_ultra_setting(
     {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            println!("settings       rt_local_shadows held at the title's own ({t}): local lights cast blocky tiles above it (LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1 lets it run)");
+            println!("settings       rt_local_shadows held at the title's own ({t}) (LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=0)");
         });
         return Some(t);
     }
@@ -446,7 +463,11 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     static TREES_FREE: OnceLock<bool> = OnceLock::new();
     static THIN_FREE: OnceLock<bool> = OnceLock::new();
     static LOCAL_FREE: OnceLock<bool> = OnceLock::new();
-    let sun_free = *SUN_FREE.get_or_init(|| std::env::var("LARP_RT_SUN_ABOVE_LOW").is_ok_and(|v| v.trim() == "1"));
+    // The sun's and the lamps' ray-traced shadows run at the level chosen. What they were held for is
+    // fixed: hair glowed where its tiles missed the title's hair shadow programs, which the tile
+    // classification reaches with ray tracing on once `apps/larp` `hair` makes the hair's boxes; and
+    // the lamps' blocky tiles were the shadow atlas's layout (`by_hash::SHADOW_ATLAS_LAYOUT`).
+    let sun_free = *SUN_FREE.get_or_init(|| !env_flag_off(std::env::var("LARP_RT_SUN_ABOVE_LOW").ok().as_deref()));
     let sun_shadows_clamp = *SUN_SHADOWS_CLAMP.get_or_init(|| {
         sun_shadows_clamped(
             std::env::var("LARP_SUN_SHADOWS_MEDIUM").ok().as_deref(),
@@ -462,7 +483,8 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     let trees_free = tree_quality_hook()
         || *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
-    let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
+    let local_free = *LOCAL_FREE
+        .get_or_init(|| !env_flag_off(std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").ok().as_deref()));
     let gi_ultra_free = gi_ultra_requested() || crate::rtultra::experimental();
     clamp_ultra_setting(
         key,
@@ -814,47 +836,7 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             t if ["auto", "nvidia", "nyquist", "soft"].iter().any(|curve| t.eq_ignore_ascii_case(curve)) => Some(-1.0),
             t => t.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=2.0).contains(v)),
         },
-        Target::HdrTonemap { field: 0 } => {
-            let t = text.trim().to_ascii_lowercase();
-            if t == "off" {
-                Some(-1.0)
-            } else {
-                larp_gpu::tonemap::tone_mapper_of(&t)
-                    .map(f64::from)
-                    .or_else(|| t.parse::<f64>().ok().filter(|v| (-1.0..=6.0).contains(v)))
-            }
-        }
-        Target::HdrTonemap { field: 1 } => match text.trim() {
-            t if t.eq_ignore_ascii_case("display") || t == "0" => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=10000.0).contains(v)),
-        },
-        Target::HdrTonemap { field: 2 } => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
-        Target::HdrTonemap { field: 4 } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.05..=8.0).contains(v)),
-        Target::HdrTonemap { field: 10 | 11 | 12 | 20 | 21 | 22 } => {
-            text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-        }
-        Target::HdrTonemap { field: 13 | 14 } => {
-            text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=2.0).contains(v))
-        }
-        Target::HdrTonemap { field: 16 } => text.trim().parse::<f64>().ok().filter(|v| (1.0..=500.0).contains(v)),
-        Target::HdrTonemap { field: 17 } => match text.trim() {
-            "0" => Some(0.0),
-            "2.2" | "1" => Some(1.0),
-            "2.4" | "2" => Some(2.0),
-            _ => None,
-        },
-        Target::HdrTonemap { field: 18 } => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            "2" => Some(2.0),
-            _ => None,
-        },
-        Target::HdrTonemap { field: 19 | 23 } => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            _ => None,
-        },
-        Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
+        Target::RenoDx { field } => larp_gpu::renodx::parse(field, text).map(f64::from),
         Target::VramLimit => match text.trim() {
             t if t.eq_ignore_ascii_case("off") || t == "0" => Some(0.0),
             t => t
@@ -926,7 +908,7 @@ pub fn env_takes_every_choice(s: &Setting) -> bool {
 }
 
 pub fn env_locks(s: &Setting) -> bool {
-    !matches!(s.target, Target::HdrTonemap { .. } | Target::TextureBias)
+    !matches!(s.target, Target::RenoDx { .. } | Target::TextureBias)
 }
 
 const TESSELLATION: [&str; 3] = ["tessellation", "tree_tessellation_enabled", "water_tessellation_quality"];
@@ -970,7 +952,7 @@ fn choice_pick(def: &Setting, value: f64) -> Pick {
 /// - `Target::TextureBias`: `LARP_TEXTURE_BIAS=auto` (`< 0.0`) is the launcher default
 ///   and never overwrites a saved `settings.ini` override; any explicit manual offset
 ///   (`>= 0.0`) overrides `settings.ini` for this run while keeping F10 unlocked.
-/// - `Target::HdrTonemap`: `LARP_HDR_*` seeds startup only when `settings.ini` has no
+/// - `Target::RenoDx`: its variables seed startup only when `settings.ini` has no
 ///   saved override (`o.wanted.is_none()`), preserving saved F10 tweaks over launcher defaults.
 ///
 /// Returns the exact startup float when seeded (preserving off-grid numeric env values
@@ -989,7 +971,7 @@ fn seed_unlocked_env_value(o: &mut Opt) -> Option<f64> {
                 None
             }
         }
-        Target::HdrTonemap { .. } => {
+        Target::RenoDx { .. } => {
             if o.wanted.is_none() {
                 o.wanted = choice_pick(o.def, v);
                 Some(v)
@@ -1101,7 +1083,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::VramLimit => larp_gpu::cardmem::ask_percent(value.unwrap_or(0.0).round() as u32),
         Target::TextureBias => larp_gpu::sampler::set_upscaler_bias(value.map_or(-1.0, |v| v as f32)),
-        Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
+        Target::RenoDx { field } => larp_gpu::renodx::ask(field, value),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => set_first_person_fov(value),
@@ -1402,14 +1384,6 @@ pub fn load(path: PathBuf) {
                 );
             }
         }
-        // Unified vignette restore: if [graphics] vignette = true, never lose to a stale 0.00 hdr_vignette.
-        if doc.get_bool("graphics", "vignette") == Some(true) {
-            if let Some(v) = opts.iter_mut().find(|o| o.def.key == "hdr_vignette") {
-                if v.wanted.is_some_and(|i| v.def.choices[i].value == 0.0) {
-                    v.wanted = None;
-                }
-            }
-        }
         (file::File::parse(""), lmb_path)
     } else {
         let text = match std::fs::read_to_string(&path) {
@@ -1499,12 +1473,6 @@ pub fn load(path: PathBuf) {
     if let Some(note) = opts.iter().find_map(|o| flicker_note(o.def, o.wanted, tree_tessellation_allowed())) {
         tracing::warn!("settings: {} {note}", display_path.display());
         larp_gpu::bug_bundle::note_setting(note.to_owned());
-    }
-    if larp_gpu::tonemap::vignette_off()
-        && let Some(vignette) = opts.iter_mut().find(|o| o.def.key == "hdr_vignette")
-    {
-        vignette.wanted = None;
-        vignette.env = None;
     }
     let dof_initial = std::env::var("LARP_DOF")
         .ok()
@@ -1659,6 +1627,37 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
     // SAFETY: same width and alignment as the title's own store.
     unsafe { (at as *mut u32).write_volatile(want) };
     Some(was)
+}
+
+/// Where the title keeps how far the real one of a pair of a real and a plain far building goes, and the factor to have there
+/// (an f32's bits); 0: none.
+static HOUSES_AT: AtomicUsize = AtomicUsize::new(0);
+static HOUSES_WANT: AtomicU32 = AtomicU32::new(0);
+static HOUSES_SAID: std::sync::Once = std::sync::Once::new();
+
+/// From now on the title's number at `at` is `times` wherever the title has put its own 1.0 there.
+pub fn real_houses_at(at: usize, times: f32) {
+    HOUSES_WANT.store(times.to_bits(), Ordering::Relaxed);
+    HOUSES_AT.store(at, Ordering::Relaxed);
+}
+
+/// What to put where `was` is: the title writes its table when a world starts, and before that it is empty.
+fn houses_hold(was: u32, want: u32) -> Option<u32> {
+    (want != 0 && was == 1.0f32.to_bits() && was != want).then_some(want)
+}
+
+/// Puts the factor for real buildings where the title has just written its own. Every frame, from `asking`.
+fn real_houses_once() {
+    let at = HOUSES_AT.load(Ordering::Relaxed);
+    if at == 0 {
+        return;
+    }
+    // SAFETY: a mapped, aligned number of the title's, which it writes as a world starts and reads once a frame.
+    let number = unsafe { AtomicU32::from_ptr(at as *mut u32) };
+    if let Some(now) = houses_hold(number.load(Ordering::Relaxed), HOUSES_WANT.load(Ordering::Relaxed)) {
+        number.store(now, Ordering::Relaxed);
+        HOUSES_SAID.call_once(|| tracing::info!(times = f32::from_bits(now), "settings: real buildings stand this many times as far out (LARP_REAL_HOUSES)"));
+    }
 }
 
 fn lod_say(said: &AtomicU8) -> bool {
@@ -1869,7 +1868,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::VramLimit
             | Target::TextureBias
-            | Target::HdrTonemap { .. }
+            | Target::RenoDx { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -1878,12 +1877,31 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     }
 }
 
+/// The global illumination's level last given to the title (0 low to 3 ultra), -1 before the first.
+static GI_LEVEL: AtomicI32 = AtomicI32::new(-1);
+
+/// The global illumination's level last given to the title, ours or its own: at its every apply, and
+/// where a live change is handed to its settings manager, before the reset that takes it. `rtultra`
+/// sets the screen probes' clamp by it. None before the first apply.
+pub(crate) fn gi_level() -> Option<usize> {
+    usize::try_from(GI_LEVEL.load(Ordering::Acquire)).ok()
+}
+
+fn is_gi(target: Target) -> bool {
+    static GI: OnceLock<Option<Target>> = OnceLock::new();
+    *GI.get_or_init(|| SETTINGS.iter().find(|s| s.key == "global_illumination_quality").map(|s| s.target))
+        == Some(target)
+}
+
 /// Puts an option's value into a settings block; nothing for one of the
 /// layer's own options.
 ///
 /// # Safety
 /// As [`write`].
 unsafe fn put(block: *mut u8, target: Target, v: f64) {
+    if is_gi(target) {
+        GI_LEVEL.store(v as i32, Ordering::Release);
+    }
     // SAFETY: the caller's block; the offsets lie inside it (the table).
     unsafe {
         match target {
@@ -1921,7 +1939,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::VramLimit
             | Target::TextureBias
-            | Target::HdrTonemap { .. }
+            | Target::RenoDx { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -1960,6 +1978,7 @@ unsafe fn apply_ours(block: *mut u8, raw: &[boot::RawStamp]) -> Option<(Option<f
     let ext_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let (mut reflection, mut gi) = (None, None);
+    let raw_live = &s.store.raw_live;
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1969,7 +1988,12 @@ unsafe fn apply_ours(block: *mut u8, raw: &[boot::RawStamp]) -> Option<(Option<f
             Target::Field { at, .. } => raw.iter().find(|stamp| stamp.at == at).map(|stamp| stamp.value),
             _ => None,
         };
-        let explicit = saved_raw.or_else(|| o.written());
+        // A raw field the menu changed in this run: its value, or the title's own, which was read
+        // before the file's was put over it.
+        let explicit = match raw_live.get(o.def.key) {
+            Some(live) if !first => live.or(o.title),
+            _ => saved_raw.or_else(|| o.written()),
+        };
         if first || explicit.is_none() {
             o.title = Some(was);
         }
@@ -1994,6 +2018,9 @@ unsafe fn apply_ours(block: *mut u8, raw: &[boot::RawStamp]) -> Option<(Option<f
             "reflection_quality" => reflection = Some(effective.unwrap_or(was)),
             "global_illumination_quality" => gi = Some(effective.unwrap_or(was)),
             _ => {}
+        }
+        if effective.is_none() && is_gi(o.def.target) {
+            GI_LEVEL.store(was as i32, Ordering::Release);
         }
         if let Some(v) = effective {
             // SAFETY: as above, and writable (the caller).
@@ -2084,6 +2111,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    real_houses_once();
     crate::rtultra::frame();
     crate::rrtitle::probe();
     #[cfg(feature = "diagnostics")]
@@ -2116,6 +2144,8 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let mut live_frame_rate: Option<Option<u32>> = None;
+    let mut raw_reset = false;
+    let raw_live = &s.store.raw_live;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -2148,6 +2178,7 @@ pub unsafe fn asking(manager: usize) {
                 // SAFETY: our copy, BLOCK_SIZE bytes.
                 unsafe { put(block, o.def.target, v) };
                 given.push(format!("{}={}", o.def.key, o.number(v)));
+                raw_reset |= o.def.when == When::Now && raw_live.contains_key(o.def.key);
                 if o.def.key == "frame_rate" {
                     live_frame_rate = Some(Some(v.round() as u32));
                 }
@@ -2173,13 +2204,18 @@ pub unsafe fn asking(manager: usize) {
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
         set(manager, block as usize)
     };
+    // A raw field the title takes without a frame reset: what it sizes or makes from the field is
+    // made again by one, asked for once the change is committed.
+    let reset = raw_reset && changed & 1 != 0 && larp_gpu::dlss::ask_frame_reset();
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),
-        if changed & 1 != 0 {
+        if reset {
+            "; its frame reset is asked for"
+        } else if changed & 1 != 0 {
             ""
         } else {
             "; it took no change"
@@ -2536,7 +2572,7 @@ mod tests {
     #[test]
     fn ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs() {
         use super::clamp_ultra_setting;
-        // rt_directional_shadows still held at Low (0.0) by default
+        // rt_directional_shadows held at Low (0.0) only when asked (LARP_RT_SUN_ABOVE_LOW=0)
         assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), false, false, false, false, false, false, false), Some(0.0));
         assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), true, false, false, false, false, false, false), Some(3.0));
         // #96: shadow_soft_shadows and directional_shadow_quality pass through by default
@@ -2558,6 +2594,15 @@ mod tests {
         assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, true, false, false, false), Some(3.0));
         assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, true, false, false), Some(3.0));
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false, true, false), Some(3.0));
+    }
+
+    #[test]
+    fn real_buildings_get_their_factor_where_the_title_has_put_its_own_and_nowhere_else() {
+        let (one, two) = (1.0f32.to_bits(), 2.0f32.to_bits());
+        assert_eq!(super::houses_hold(one, two), Some(two));
+        // Before a world the table is empty; what is ours already stays; none is asked for.
+        assert_eq!([super::houses_hold(0, two), super::houses_hold(two, two), super::houses_hold(one, 0), super::houses_hold(one, one)], [None; 4]);
+        assert_eq!(super::houses_hold(0.5f32.to_bits(), two), None, "a number of the title's we do not know");
     }
 
     #[test]
@@ -2657,21 +2702,20 @@ mod tests {
         const NAME: &str = "settings::tests::saved_raw_values_go_through_the_guards_and_the_telemetry_reports_what_was_written";
         const OPT_INS: [&str; 3] = ["LARP_RT_GI_ULTRA", "LARP_RT_SUN_ABOVE_LOW", "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL"];
         if std::env::var_os(CHILD).is_none() {
-            for opted_in in [false, true] {
+            for switches in [None, Some("1"), Some("0")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                child.args(["--exact", NAME]).env(CHILD, if opted_in { "1" } else { "0" });
+                child.args(["--exact", NAME]).env(CHILD, switches.unwrap_or_default());
                 for var in OPT_INS {
-                    if opted_in {
-                        child.env(var, "1");
-                    } else {
-                        child.env_remove(var);
-                    }
+                    match switches {
+                        Some(v) => child.env(var, v),
+                        None => child.env_remove(var),
+                    };
                 }
-                assert!(child.status().unwrap().success(), "opted in: {opted_in}");
+                assert!(child.status().unwrap().success(), "switches: {switches:?}");
             }
             return;
         }
-        let opted_in = std::env::var(CHILD).as_deref() == Ok("1");
+        let held = std::env::var(CHILD).as_deref() == Ok("0");
         let mut doc = larp_settings_core::toml::LmbDoc::parse(
             "[graphics.game]\nglobal_illumination_quality = \"ultra\"\nrt_directional_shadows = \"ultra\"\nrt_local_shadows = \"ultra\"\n",
         );
@@ -2699,11 +2743,12 @@ mod tests {
             super::write(block, gi_at, Kind::I32, 1.0);
             super::write(block, local_at, Kind::I32, 1.0);
         }
-        let want = if opted_in { [2.0, 3.0, 3.0] } else { [2.0, 0.0, 1.0] };
+        // The sun's and the lamps' rays run at the level saved, unless their switch is 0.
+        let want = if held { [2.0, 0.0, 1.0] } else { [2.0, 3.0, 3.0] };
         for apply in 1..=2 {
             let (_, gi) = unsafe { super::apply_ours(block, stamps) }.expect("settings state");
             let written = [gi_at, sun_at, local_at].map(|at| unsafe { super::read(block, at, Kind::I32) });
-            assert_eq!(written, want, "apply {apply}, opted in: {opted_in}");
+            assert_eq!(written, want, "apply {apply}, held: {held}");
             assert_eq!(gi, Some(written[0]), "apply {apply}: GI telemetry must report the GI written");
         }
     }
@@ -2813,6 +2858,48 @@ mod tests {
         unsafe { super::write(block, raw.offset, kind, 0.0) };
         unsafe { applying(block) };
         assert_eq!(unsafe { super::read(block, raw.offset, kind) }, choice.value, "every apply restamps {}", raw.key);
+    }
+
+    #[test]
+    fn a_raw_value_changed_in_play_stands_over_the_saved_one_and_gives_the_titles_own_back() {
+        use larp_game::settings::Kind;
+        const CHILD: &str = "LARP_TEST_RAW_LIVE_AT_APPLY";
+        const NAME: &str = "settings::tests::a_raw_value_changed_in_play_stands_over_the_saved_one_and_gives_the_titles_own_back";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME]).env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (key, at) = ("particle_quality", 0x4c0);
+        let stamps = super::boot::raw_stamps(&larp_settings_core::toml::LmbDoc::parse(&format!("[raw_block]\n{key} = \"low\"\n")));
+        let (opts, _) = saved_options("");
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            store: store::Store::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        });
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        let read = || unsafe { super::read(block, at, Kind::I32) };
+        let apply = || unsafe { super::apply_ours(block, &stamps) }.expect("settings state");
+        let live = |v: Option<f64>| {
+            state().as_mut().unwrap().store.raw_live.insert(key, v);
+        };
+        unsafe { super::write(block, at, Kind::I32, 1.0) };
+        apply();
+        assert_eq!(read(), 0.0, "the file's value at the first apply");
+        live(Some(3.0));
+        apply();
+        assert_eq!(read(), 3.0, "the menu's value in play");
+        apply();
+        assert_eq!(read(), 3.0, "and at every apply after it");
+        live(None);
+        apply();
+        assert_eq!(read(), 1.0, "Game default is the title's own, not the file's or the last one");
     }
 
     fn saved_options(text: &str) -> (Vec<Opt>, Vec<(String, String)>) {
@@ -3072,7 +3159,7 @@ mod tests {
                 no_variable.push(s.key);
             }
         }
-        assert_eq!(no_variable, ["hdr_gamma_correction", "hdr_hue_processor", "hdr_per_channel", "hdr_renodx_upgrade"]);
+        assert_eq!(no_variable, [""; 0]);
         let restarting: Vec<&str> = SETTINGS.iter().filter(|s| super::restarts_title(s)).map(|s| s.key).collect();
         assert_eq!(restarting.len(), 4, "{restarting:?}");
         assert!(restarting.contains(&"frame_generator"));
@@ -3214,15 +3301,15 @@ mod tests {
     }
 
     #[test]
-    fn hdr_tonemap_env_seeds_unset_options_while_preserving_saved_ini_and_f10_unlock() {
+    fn renodx_env_seeds_unset_options_while_preserving_saved_ini_and_f10_unlock() {
         use super::{Opt, apply_startup_with, env_value, parse};
 
         let game_nits = SETTINGS.iter().find(|s| s.key == "hdr_game_nits").expect("hdr_game_nits exists");
         let tonemap = SETTINGS.iter().find(|s| s.key == "hdr_tonemap").expect("hdr_tonemap exists");
         let peak_nits = SETTINGS.iter().find(|s| s.key == "hdr_peak_nits").expect("hdr_peak_nits exists");
-        let gamma = SETTINGS.iter().find(|s| s.key == "hdr_gamma_correction").expect("hdr_gamma_correction exists");
+        let gamut = SETTINGS.iter().find(|s| s.key == "renodx_gamut").expect("renodx_gamut exists");
 
-        // Unset settings.ini entries seed from LARP_HDR_* env vars and clear o.env.
+        // Unset settings.ini entries seed from their variables and clear o.env.
         let mut opts = vec![
             Opt {
                 def: game_nits,
@@ -3235,12 +3322,12 @@ mod tests {
             },
             Opt {
                 def: tonemap,
-                wanted: parse(tonemap, "aces").expect("aces choice"),
+                wanted: parse(tonemap, "psychov").expect("psychov choice"),
                 running: None,
                 launch_value: None,
                 queued: None,
                 title: None,
-                env: env_value(tonemap, "renodrt").map(|v| ("renodrt".to_owned(), v)),
+                env: env_value(tonemap, "vanilla").map(|v| ("vanilla".to_owned(), v)),
             },
             Opt {
                 def: peak_nits,
@@ -3252,13 +3339,13 @@ mod tests {
                 env: env_value(peak_nits, "1037").map(|v| ("1037".to_owned(), v)),
             },
             Opt {
-                def: gamma,
+                def: gamut,
                 wanted: None,
                 running: None,
                 launch_value: None,
                 queued: None,
                 title: None,
-                env: env_value(gamma, "2.2").map(|v| ("2.2".to_owned(), v)),
+                env: env_value(gamut, "bt2020").map(|v| ("bt2020".to_owned(), v)),
             },
         ];
         let mut applied = Vec::new();
@@ -3267,17 +3354,17 @@ mod tests {
         assert_eq!(
             applied,
             [
-                (Target::HdrTonemap { field: 2 }, Some(200.0)),
-                (Target::HdrTonemap { field: 0 }, Some(2.0)),
-                (Target::HdrTonemap { field: 1 }, Some(1037.0)),
-                (Target::HdrTonemap { field: 17 }, Some(1.0)),
+                (Target::RenoDx { field: 1 }, Some(200.0)),
+                (Target::RenoDx { field: 3 }, Some(3.0)),
+                (Target::RenoDx { field: 0 }, Some(1037.0)),
+                (Target::RenoDx { field: 4 }, Some(2.0)),
             ]
         );
         assert!(opts.iter().all(|o| o.env.is_none()), "all HDR options stay unlocked for F10");
         assert_eq!(opts[0].wanted, parse(game_nits, "200").unwrap());
         assert_eq!(opts[0].running, parse(game_nits, "200").unwrap());
-        assert_eq!(opts[1].wanted, parse(tonemap, "aces").unwrap(), "saved F10 tonemap wins over launcher env");
+        assert_eq!(opts[1].wanted, parse(tonemap, "psychov").unwrap(), "saved F10 tonemap wins over launcher env");
         assert_eq!(opts[2].wanted, None, "off-grid peak nits passes exact startup float without snapping");
-        assert_eq!(opts[3].wanted, parse(gamma, "2.2").unwrap(), "gamma 2.2 maps to choice 1.0, not 2.2");
+        assert_eq!(opts[3].wanted, parse(gamut, "bt2020").unwrap());
     }
 }

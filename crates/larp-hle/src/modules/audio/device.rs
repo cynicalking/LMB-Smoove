@@ -15,6 +15,11 @@ use windows::Win32::Foundation::E_FAIL;
 #[path = "spatial.rs"]
 mod spatial;
 
+/// How many moving sound objects the title's device offers ([`spatial::objects_offered`]).
+pub(super) fn spatial_objects_offered() -> u32 {
+    spatial::objects_offered()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid {

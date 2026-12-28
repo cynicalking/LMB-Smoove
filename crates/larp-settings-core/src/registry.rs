@@ -170,6 +170,12 @@ const fn int(min: i64, max: i64, step: i64, unit: &'static str) -> Kind {
 const fn floats(values: &'static [f64]) -> Kind {
     Kind::FloatStep { values }
 }
+/// The steps of the RenoDX mod's exposure in F10.
+const EXPOSURES: &[f64] = &[
+    0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8,
+    0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.35, 1.4, 1.45, 1.5, 1.55, 1.6, 1.65,
+    1.7, 1.75, 1.8, 1.85, 1.9, 1.95, 2.0,
+];
 const fn output_size(text: &'static str, width: u32, height: u32) -> Choice {
     c(text, (width as u64 * 65536 + height as u64) as f64)
 }
@@ -207,14 +213,14 @@ macro_rules! registry {
 
 registry! {
     Graphics / Standard / Both {
-        GraphicsPreset, "meta", "profile", "Graphics preset", Restart, UserPersonal, choices!("custom", "ps5_pro", "series_x", "series_s", "low_spec_8gb", "high_end_pc", "low-end", "performance", "restore"), "custom", Engine("graphics_preset");
+        GraphicsPreset, "meta", "profile", "Graphics preset", Restart, UserPersonal, choices!("custom", "ps5_pro", "ps5_pro_lite", "series_x", "series_s", "low_spec_8gb", "high_end_pc", "low-end", "performance", "restore"), "custom", Engine("graphics_preset");
         Upscaler, "graphics", "upscaler", "Upscaler", FrameReset, Quality, choices!("off", "dlss", "fsr", "dittosr", "xess"), "dlss", Engine("LARP_UPSCALER");
         UpscalerMode, "graphics", "upscaler_mode", "Upscaling quality", FrameReset, Quality, choices!("native", "ultra-quality", "quality", "balanced", "perf", "ultra-perf"), "quality", Engine("LARP_UPSCALER_SCALE");
         DlssPreset, "graphics", "dlss_preset", "DLSS model preset", FrameReset, Quality, choices!("default", "j", "k", "l", "m"), "default", Engine("LARP_DLSS_PRESET");
         RayReconstruction, "graphics", "ray_reconstruction", "Ray Reconstruction", FrameReset, Quality, Kind::Bool, "off", Engine("LARP_UPSCALER");
         RrMode, "graphics", "rr_mode", "Ray Reconstruction quality", FrameReset, Quality, choices!("default", "native", "quality", "balanced", "perf", "ultra-perf"), "default", Engine("LARP_DLSS_RR_SCALE");
         FgCamera, "graphics", "fg_camera", "FG camera mode", Restart, Quality, choices!("projection", "synced", "real"), "projection", Engine("LARP_FG_CAMERA");
-        FgBackend, "graphics", "fg_backend", "Frame generation backend", Restart, Quality, choices!("auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess", "mvfg"), "auto", Engine("LARP_FG_BACKEND");
+        FgBackend, "graphics", "fg_backend", "Frame generation backend", Restart, Quality, choices!("auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "mvfg"), "auto", Engine("LARP_FG_BACKEND");
         FgMultiplier, "graphics", "fg_multiplier", "Frame generation multiplier", FrameReset, Quality, choices!("off", "2x", "3x", "4x", "5x", "6x"), "off", Engine("LARP_FRAME_GENERATION");
         LatencyMode, "graphics", "latency_mode", "Latency mode", Live, Quality, choices!("off", "reflex", "reflex_boost", "frame_warp"), "reflex", Engine("LARP_REFLEX");
         Sharpening, "graphics", "sharpening", "Sharpening", Live, Quality, floats(&[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]), "0", Engine("LARP_SHARPENING");
@@ -258,10 +264,9 @@ registry! {
         BackgroundFps, "display", "background_fps", "Background FPS", Restart, UserPersonal, int(0, 240, 1, "fps"), "30", Engine("LARP_UNFOCUSED_FPS");
         Hdr, "display", "hdr", "HDR output", Restart, UserPersonal, Kind::Bool, "off", Engine("LARP_HDR");
         HdrAuto, "display", "hdr_auto", "Automatic HDR detection", Restart, UserPersonal, Kind::Bool, "on", Engine("LARP_HDR_AUTO");
-        HdrTonemap, "display", "hdr_tonemap", "HDR tone mapping", Live, UserPersonal, choices!("vanilla", "off", "renodrt", "renodx", "psychov", "aces", "dice", "reinhard"), "vanilla", Engine("LARP_HDR_TONEMAP");
-        HdrPeakNits, "display", "hdr_peak_nits", "HDR peak brightness", Live, UserPersonal, int(0, 10000, 1, "nits"), "0", Engine("LARP_HDR_PEAK_NITS");
-        HdrPaperWhite, "display", "hdr_paper_white", "HDR paper white", Live, UserPersonal, int(80, 500, 1, "nits"), "203", Engine("LARP_HDR_PAPER_WHITE");
-        HdrBrightness, "display", "hdr_brightness", "HDR brightness", Live, UserPersonal, floats(&[0.25, 0.5, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30, 1.35, 1.40, 1.45, 1.50, 1.55, 1.60, 1.65, 1.70, 1.75, 1.80, 1.85, 1.90, 1.95, 2.0, 2.5, 3.0, 4.0]), "1", Engine("LARP_HDR_BRIGHTNESS");
+        HdrTonemap, "display", "hdr_tonemap", "Tone mapper (RenoDX)", Live, UserPersonal, choices!("photopic_drt", "vanilla", "vanilla_plus", "psychov", "sdr", "off"), "photopic_drt", Engine("LARP_HDR_TONEMAP");
+        HdrPeakNits, "display", "hdr_peak_nits", "Peak brightness", Live, UserPersonal, int(0, 10000, 1, "nits"), "0", Engine("LARP_HDR_PEAK_NITS");
+        HdrPaperWhite, "display", "hdr_paper_white", "Game brightness", Live, UserPersonal, int(80, 500, 1, "nits"), "203", Engine("LARP_HDR_PAPER_WHITE");
     }
     Controls / Standard / Both {
         KbmEnabled, "controls", "kbm_enabled", "Keyboard and mouse", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_CONTROLS");
@@ -324,6 +329,55 @@ registry! {
         UiHalf, "graphics", "ui_half", "HUD and UI resolution", Restart, Quality, choices!("default", "off"), "default", Backend::LauncherOnly;
         CheckUpdates, "updates", "check_on_startup", "Check for updates", Restart, UserPersonal, Kind::Bool, "on", Backend::LauncherOnly;
         UpdateChannel, "updates", "channel", "Update channel", Restart, UserPersonal, choices!("auto", "stable", "experimental"), "auto", Backend::LauncherOnly;
+    }
+    // What LMB Smoove adds. Section `smoove`: the engine gives each to the switch of its name at
+    // the start (`larp_hle::settings::lmb_config`, `build_startup_plan`), `[overrides]` before it.
+    PreLaunch / Standard / LauncherOnly {
+        TreeReach, "smoove", "tree_reach", "3D tree distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3", "4"), "2.5", Engine("LARP_TREE_REACH");
+        TreeDetail, "smoove", "tree_detail", "Tree and plant detail", Restart, Quality, choices!("0", "1.5", "2", "3", "4", "6", "8"), "4", Engine("LARP_TREE_DETAIL");
+        RealHouses, "smoove", "real_houses", "Real building distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3"), "2", Engine("LARP_REAL_HOUSES");
+        TexturesFiner, "smoove", "textures_finer", "Fine texture distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3", "4"), "2.5", Engine("LARP_TEXTURES_FINER");
+        TextureAsk, "smoove", "texture_ask", "Road and wall texture range", Restart, Quality, choices!("0", "60", "100", "150", "300", "600", "1000"), "300", Engine("LARP_TEXTURE_ASK");
+        TextureHold, "smoove", "texture_hold", "Keep textures loaded", Restart, Quality, choices!("0", "2000", "5000", "10000", "20000", "30000"), "10000", Engine("LARP_TEXTURE_HOLD_MS");
+        TexturesForOutput, "smoove", "textures_for_output", "Textures for the shown size", Restart, Quality, Kind::Bool, "on", Engine("LARP_TEXTURES_FOR_OUTPUT");
+        SunRays, "smoove", "sun_rays", "Sun shadow rays", Restart, Quality, choices!("off", "1", "2", "3", "4"), "4", Engine("LARP_SUN_RAYS");
+        SunFullRate, "smoove", "sun_full_rate", "Sun shadows under trees", Restart, Quality, Kind::Bool, "on", Engine("LARP_SUN_FULL_RATE");
+        SunLeafAlpha, "smoove", "sun_leaf_alpha", "True leaf and fence shapes", Restart, Quality, Kind::Bool, "on", Engine("LARP_SUN_LEAF_ALPHA");
+        HairSunShadows, "smoove", "hair_sun_shadows", "Hair shadows from the sun", Restart, Quality, Kind::Bool, "on", Engine("LARP_HAIR_SUN_SHADOWS");
+        LampRays, "smoove", "lamp_rays", "Lamp shadow rays", Restart, Quality, choices!("auto", "on", "off"), "auto", Engine("LARP_RR_LAMPS");
+        HairLampShadows, "smoove", "hair_lamp_shadows", "Hair shadows from lamps", Restart, Quality, Kind::Bool, "on", Engine("LARP_HAIR_LAMP_SHADOWS");
+        LightShadows, "smoove", "light_shadows", "Shadows for every light", Restart, Quality, choices!("on", "off"), "on", Engine("LARP_LIGHT_SHADOWS");
+        LightShadowsReach, "smoove", "light_shadows_reach", "Smallest light with shadows", Restart, Quality, choices!("2", "2.5", "3", "4", "6", "10"), "4", Engine("LARP_LIGHT_SHADOWS_REACH");
+        RtSmallest, "smoove", "rt_smallest", "Reach of ray tracing", Restart, Quality, choices!("off", "1", "0.75", "0.5", "0.35", "0.25"), "0.5", Engine("LARP_RT_SMALLEST");
+        CsmRes, "smoove", "csm_res", "Sun shadow map size", Restart, Quality, choices!("off", "2560", "3072", "3584", "4096"), "3072", Engine("LARP_CSM_RES");
+        CsmFullFrustum, "smoove", "csm_full_frustum", "Sharpest sun map everywhere", Restart, Quality, Kind::Bool, "on", Engine("LARP_CSM_FULL_FRUSTUM");
+        GiHistory, "smoove", "gi_history", "Memory of bounced light", Restart, Quality, choices!("short", "0.96", "0.97", "0.98", "0.985", "0.99", "title"), "title", Engine("LARP_GI_HISTORY");
+        GiSteady, "smoove", "gi_steady", "Steadier bounced light", Restart, Quality, Kind::Bool, "on", Engine("LARP_GI_STEADY");
+        RrFinishGuide, "smoove", "rr_finish_guide", "Wet ground and car paint guide", Restart, Quality, Kind::Bool, "on", Engine("LARP_RR_FINISH_GUIDE");
+        RtPositions, "smoove", "rt_positions_mb", "Memory for ray-traced shapes", Restart, Quality, choices!("512", "1024", "2048", "4095"), "512", Engine("LARP_RT_POSITIONS_MB");
+        ReflexWait, "smoove", "reflex_wait", "Reflex wait before each frame", Restart, Quality, Kind::Bool, "on", Engine("LARP_REFLEX_SLEEP");
+        SoundSphere, "smoove", "sound_sphere", "3D sound for headphones", Restart, UserPersonal, choices!("on", "7.1.4", "off"), "on", Engine("LARP_SOUND_SPHERE");
+        SoundTone, "smoove", "sound_tone", "DTS Headphone:X tone", Restart, UserPersonal, choices!("off", "0.5", "dtsx", "1.5"), "off", Engine("LARP_SOUND_TONE");
+        ReShadeLoader, "smoove", "reshade", "Load ReShade", Restart, UserPersonal, Kind::Bool, "on", Engine("LARP_RESHADE");
+        RenoDxUiNits, "graphics.game", "renodx_ui_nits", "HUD and menu brightness", Live, UserPersonal, int(48, 500, 1, "nits"), "203", Engine("LARP_RENODX_UI_NITS");
+        RenoDxGamut, "graphics.game", "renodx_gamut", "Colour range", Live, UserPersonal, choices!("auto", "dci_p3", "bt2020"), "auto", Engine("LARP_RENODX_GAMUT");
+        RenoDxExposure, "graphics.game", "renodx_exposure", "Exposure", Live, UserPersonal, floats(EXPOSURES), "1", Engine("LARP_RENODX_EXPOSURE");
+        RenoDxHighlights, "graphics.game", "renodx_highlights", "Highlights", Live, UserPersonal, int(0, 100, 1, ""), "50", Engine("LARP_RENODX_HIGHLIGHTS");
+        RenoDxShadows, "graphics.game", "renodx_shadows", "Shadows", Live, UserPersonal, int(0, 100, 1, ""), "50", Engine("LARP_RENODX_SHADOWS");
+        RenoDxContrast, "graphics.game", "renodx_contrast", "Contrast", Live, UserPersonal, int(0, 100, 1, ""), "50", Engine("LARP_RENODX_CONTRAST");
+        RenoDxSaturation, "graphics.game", "renodx_saturation", "Saturation", Live, UserPersonal, int(0, 100, 1, ""), "50", Engine("LARP_RENODX_SATURATION");
+        RenoDxBlowout, "graphics.game", "renodx_blowout", "Blowout", Live, UserPersonal, int(0, 100, 1, ""), "0", Engine("LARP_RENODX_BLOWOUT");
+        RenoDxFlare, "graphics.game", "renodx_flare", "Flare", Live, UserPersonal, int(0, 100, 1, ""), "0", Engine("LARP_RENODX_FLARE");
+        RenoDxSceneGrading, "graphics.game", "renodx_scene_grading", "Scene grading", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_SCENE_GRADING");
+        RenoDxScotopicShift, "graphics.game", "renodx_scotopic_shift", "Blue shift at night", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_SCOTOPIC_SHIFT");
+        RenoDxBloom, "graphics.game", "renodx_bloom", "Bloom", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_BLOOM");
+        RenoDxLensFlares, "graphics.game", "renodx_lens_flares", "Lens flares", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_LENS_FLARES");
+        RenoDxDynamicGradient, "graphics.game", "renodx_dynamic_gradient", "Dark and tinted edges", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_DYNAMIC_GRADIENT");
+        RenoDxVignette, "graphics.game", "renodx_vignette", "Round vignette", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_VIGNETTE");
+        RenoDxFilmGrain, "graphics.game", "renodx_film_grain", "Film grain", Live, UserPersonal, int(0, 100, 1, ""), "0", Engine("LARP_RENODX_FILM_GRAIN");
+        RenoDxShadowContrast, "graphics.game", "renodx_shadow_contrast", "Local shadow contrast", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_SHADOW_CONTRAST");
+        RenoDxHighlightContrast, "graphics.game", "renodx_highlight_contrast", "Local highlight contrast", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_HIGHLIGHT_CONTRAST");
+        RenoDxDetailContrast, "graphics.game", "renodx_detail_contrast", "Local detail contrast", Live, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_RENODX_DETAIL_CONTRAST");
     }
 }
 

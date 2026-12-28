@@ -328,6 +328,8 @@ pub(crate) fn canonical_value(def: &SettingDef, value: &LmbValue) -> Option<LmbV
         ("meta", "profile", "high-end" | "ultra") => "high_end_pc",
         ("graphics", "fg_backend", "skodar" | "streamline" | "on" | "sl") => "dlss_streamline",
         ("graphics", "fg_backend", "ngx" | "native") => "dlss_ngx",
+        // LMB's own XeSS frame generation is gone; OptiScaler puts Intel's in the place of DLSS's.
+        ("graphics", "fg_backend", "xess") => "auto",
         ("graphics", "mfg_unlocker", "on" | "true" | "1" | "yes") => "auto",
         ("graphics", "mfg_unlocker", "false" | "0" | "no") => "off",
         ("graphics", "upscaler_mode" | "rr_mode", "performance") => "perf",
@@ -347,7 +349,9 @@ pub(crate) fn canonical_value(def: &SettingDef, value: &LmbValue) -> Option<LmbV
         ("display", "frame_rate", "off" | "unlimited") => "0",
         ("display", "frame_pacing", "auto") => "auto_vrr",
         ("display", "hdr_peak_nits", "auto" | "display") => "0",
-        ("display", "hdr_tonemap", "game") => "vanilla",
+        ("display", "hdr_tonemap", "game" | "native") => "vanilla",
+        // Gone with the RenoDX mod's arrival; its own default stands for them.
+        ("display", "hdr_tonemap", "renodx" | "renodrt" | "aces" | "dice" | "reinhard") => "photopic_drt",
         ("controls", "first_person_fov", "default" | "59") => "0",
         ("ui", "perf_overlay", "0" | "false") => "off",
         ("ui", "perf_overlay", "1" | "true") => "medium",

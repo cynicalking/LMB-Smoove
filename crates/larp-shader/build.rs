@@ -57,6 +57,7 @@ const SOURCES: &[&str] = &[
     "emit/interphigh.rs",
     "emit/lower.rs",
     "emit/lower/quad_perm.rs",
+    "emit/probe_words.rs",
     "emit/store_provenance.rs",
     "emit/made.rs",
     "emit/meshcounts.rs",
@@ -85,8 +86,10 @@ const SOURCES: &[&str] = &[
 const SCOPED_SOURCES: &[&str] = &[
     "emit/by_hash/rr_raw.rs",
     "emit/lower/rr_raw.rs",
-    "emit/hdr_join.rs",
+    "emit/composite.rs",
+    "emit/footage.rs",
     "emit/join.rs",
+    "emit/lower/footage.rs",
     "emit/alike.rs",
     "emit/bitcode/mesh_fold.rs",
     "emit/bitcode/opt/mesh_fold_v2.rs",
@@ -99,11 +102,11 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/sites/sun_shadows.rs",
     "emit/sun_alpha.rs",
     "emit/sun_rr.rs",
+    "emit/window_rooms.rs",
 ];
 
 const DATA_SOURCES: &[&str] = &[
     "emit/bitcode/opt/blackwell_cliff_table.rs",
-    "emit/join/hdr_join.ll",
     "emit/by_hash/alike.rs",
     "emit/by_hash/batched_lane_reads.rs",
     "emit/by_hash/bounded_scalar_reads.rs",
@@ -116,12 +119,14 @@ const DATA_SOURCES: &[&str] = &[
     "emit/by_hash/exchanged_adds.rs",
     "emit/by_hash/fog_tile_bounds.rs",
     "emit/by_hash/hair_shadows.rs",
+    "emit/by_hash/gi_ultra_probes.rs",
     "emit/by_hash/half_wave_lds.rs",
     "emit/by_hash/idle_raw_loads.rs",
     "emit/by_hash/lds_bytes.rs",
     "emit/by_hash/loops_open.rs",
     "emit/by_hash/ordered_views.rs",
     "emit/by_hash/own_barriers.rs",
+    "emit/by_hash/probe_words.rs",
     "emit/by_hash/rounded_point_samples.rs",
     "emit/by_hash/rt_opaque.rs",
     "emit/by_hash/rules.rs",
@@ -131,6 +136,8 @@ const DATA_SOURCES: &[&str] = &[
     "emit/by_hash/tiled_shadow_pairs.rs",
     "emit/by_hash/tune_table_entries.rs",
     "emit/by_hash/whole.rs",
+    "emit/join/hdr_footage_ictcp.ll",
+    "emit/join/hdr_footage_join.ll",
     "emit/sites/table.rs",
     "emit/sites/table/002e93a6cc2aa355.rs",
     "emit/sites/table/02737aba304c298a.rs",
@@ -263,9 +270,8 @@ fn emit_translator_digest() {
     out.push_str("#[doc = \"Digest of each scoped source ([`scoped_sources`]), fed only for the programs it can apply to.\"]\npub const SCOPED_DIGESTS: &[(&str, [u8; 32])] = &[");
     for &name in SCOPED_SOURCES {
         let text = read_listed(&src, name);
-        let digest = blake3::hash(&normalize::digest_input(
-            normalize::SCOPED_DOMAIN,
-            [(name, text.as_str())],
+        let digest = blake3::hash(&normalize::scoped_input(
+            name, &text, core.iter().map(|(n, t)| (*n, t.as_str())),
         ));
         write!(out, "({name:?}, {}),", byte_array(digest.as_bytes())).unwrap();
     }

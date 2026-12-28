@@ -17,7 +17,7 @@
 //! ray reconstruction.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::object::This;
 
@@ -38,6 +38,32 @@ const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
 /// binding: a menu, a load).
 pub(crate) const FRESH_FRAMES: u64 = 1;
 
+/// The most frames `LARP_RR_FRESH_FRAMES` can ask for.
+const MOST_FRESH_FRAMES: u64 = 8;
+
+/// Frames a G-buffer may be old on this dispatch, `asked` being the run's `LARP_RR_FRESH_FRAMES`: on a frame that
+/// restarts the history (a camera cut) an earlier view's guides are not taken.
+pub(crate) fn window(asked: u64, reset: bool) -> u64 {
+    if reset { FRESH_FRAMES } else { asked.clamp(FRESH_FRAMES, MOST_FRESH_FRAMES) }
+}
+
+/// Frames old the dispatch's own pass may be where none was bound since the upscaling before: the title records a frame's
+/// passes beside the last one's upscaling, so its G-buffer can be counted before that. One frame of plain DLSS
+/// instead costs the history twice, the raw reflections and, where the plain feature was released, 40 to 50 ms.
+/// (This rule and [`bound_since`] are Beer 0.15.5's, GPL-3.0-or-later.)
+const OWN_FRAMES: u64 = 2;
+
+/// The value of `LARP_RR_FRESH_FRAMES`: unset, or no number, is [`OWN_FRAMES`]; 0 and 1 are [`FRESH_FRAMES`].
+pub(crate) fn fresh_frames_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(OWN_FRAMES, |v| v.clamp(FRESH_FRAMES, MOST_FRESH_FRAMES))
+}
+
+/// Frames for which the guide targets of a pass seen are known by their address ([`guide_slot`]): as long as the pass may
+/// still be taken.
+const KNOWN_FRAMES: u64 = OWN_FRAMES;
+
 /// Whether a render target set (eight colour formats, then depth's) is the
 /// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in
 /// slot 4, nothing in 6 and 7, with depth. Its blended decal pipelines draw
@@ -54,6 +80,10 @@ pub(crate) fn is_gbuffer(formats: &[u32; 9]) -> bool {
         && formats[8] != 0
 }
 
+fn is_fresh(seen: u64, now: u64) -> bool {
+    now.saturating_sub(seen) <= FRESH_FRAMES
+}
+
 /// Whether a G-buffer seen at frame `seen` of `size` can guide an upscaling
 /// at frame `now` of a `render`-sized scene.
 pub(crate) fn usable(
@@ -62,7 +92,7 @@ pub(crate) fn usable(
     size: [u32; 2],
     render: [u32; 2],
 ) -> Result<(), &'static str> {
-    if now.saturating_sub(seen) > FRESH_FRAMES {
+    if !is_fresh(seen, now) {
         return Err("no G-buffer bound in the last frames");
     }
     if size[0] < render[0] || size[1] < render[1] {
@@ -97,13 +127,30 @@ struct Seen {
     albedo_srgb: bool,
     size: [u32; 2],
     frame: u64,
+    /// [`LOOKUPS`] when it was bound.
+    mark: u64,
     vectors: usize,
     depth: usize,
 }
 
+struct State {
+    seen: Vec<Seen>,
+    main_dispatch: Option<(usize, usize)>,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self { seen: Vec::new(), main_dispatch: None }
+    }
+}
+
 const KEPT: usize = 8;
 
-static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+static SEEN: Mutex<State> = Mutex::new(State::new());
+
+fn is_main_pass(seen: &Seen, main_dispatch: Option<(usize, usize)>) -> bool {
+    main_dispatch.is_some_and(|dispatch| pairs((seen.vectors, seen.depth), dispatch))
+}
 
 #[cfg(test)]
 pub(crate) static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -125,32 +172,46 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8], depth: usize
         albedo_srgb: formats[0] == RGBA8_UNORM_SRGB,
         size: [desc.Width as u32, desc.Height],
         frame: crate::frame::current(),
+        mark: LOOKUPS.load(Relaxed),
         vectors: slots[MOTION_SLOT],
         depth,
     };
-    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if all.is_empty() {
+    record_seen(seen, formats);
+}
+
+fn record_seen(seen: Seen, formats: &[u32; 9]) {
+    let mut state = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if state.seen.is_empty() {
         tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
     }
-    let larger_current = all.iter().any(|kept| {
-        (seen.size[0] < kept.size[0] || seen.size[1] < kept.size[1])
-            && seen.frame.saturating_sub(kept.frame) < REPLACED_AFTER
-    });
-    if larger_current {
+    let main_dispatch = state.main_dispatch;
+    let seen_is_main = is_main_pass(&seen, main_dispatch);
+    let main_current = !seen_is_main
+        && state
+            .seen
+            .iter()
+            .any(|kept| is_main_pass(kept, main_dispatch) && seen.frame.saturating_sub(kept.frame) < REPLACED_AFTER);
+    let larger_current = !seen_is_main
+        && state.seen.iter().any(|kept| {
+            (seen.size[0] < kept.size[0] || seen.size[1] < kept.size[1])
+                && seen.frame.saturating_sub(kept.frame) < REPLACED_AFTER
+        });
+    if main_current {
+        OTHER_VIEW_PASSED.fetch_add(1, Relaxed);
+    } else if larger_current {
         SMALLER_PASSED.fetch_add(1, Relaxed);
     } else {
-        for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
-            target.store(resource, Relaxed);
-        }
+        GUIDE_TARGETS.store(seen.frame, seen.slots);
     }
-    keep(&mut all, seen);
+    keep(&mut state.seen, seen, main_dispatch);
+    publish(&state.seen);
 }
 
 fn area(size: [u32; 2]) -> u64 {
     u64::from(size[0]) * u64::from(size[1])
 }
 
-fn keep(all: &mut Vec<Seen>, seen: Seen) {
+fn keep(all: &mut Vec<Seen>, seen: Seen, main_dispatch: Option<(usize, usize)>) {
     if let Some(at) = all
         .iter()
         .position(|s| s.size == seen.size && s.vectors == seen.vectors && s.depth == seen.depth)
@@ -159,9 +220,16 @@ fn keep(all: &mut Vec<Seen>, seen: Seen) {
         return;
     }
     if all.len() >= KEPT
-        && let Some((at, evicted)) = all.iter().enumerate().min_by_key(|(_, s)| (s.frame, area(s.size)))
+        && let Some((at, evicted)) = all
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (s.frame, is_main_pass(s, main_dispatch), area(s.size)))
     {
-        if evicted.frame == seen.frame && area(evicted.size) > area(seen.size) {
+        let evicted_main = is_main_pass(evicted, main_dispatch);
+        let seen_main = is_main_pass(&seen, main_dispatch);
+        if evicted.frame == seen.frame
+            && ((evicted_main && !seen_main) || (evicted_main == seen_main && area(evicted.size) > area(seen.size)))
+        {
             return;
         }
         all.swap_remove(at);
@@ -169,14 +237,38 @@ fn keep(all: &mut Vec<Seen>, seen: Seen) {
     all.push(seen);
 }
 
+/// Lookups of the guides so far ([`guides`], one an upscaling): tells a pass bound since the last one.
+static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_RR_GUIDES_THIS_FRAME` (default on). Off, Ray Reconstruction gave way to plain DLSS for a frame or two at 9 of
+/// 21 camera cuts of a play: the title had begun two more frames before the cut's upscaling was recorded.
+fn this_frame_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&ON, "LARP_RR_GUIDES_THIS_FRAME", "guides bound since the last upscaling count")
+}
+
+/// The newest large enough pass of the dispatch's own vectors and depth bound since the lookup before `mark`: it is
+/// this frame's, though the title has begun more frames while the commands were being recorded. At most
+/// [`MOST_FRESH_FRAMES`] of them: after a load or a menu without an upscaling an older pass is another scene's.
+/// `passes`: (mark, frame, size, own).
+fn bound_since(passes: impl Iterator<Item = (u64, u64, [u32; 2], bool)>, mark: u64, now: u64, render: [u32; 2]) -> Option<usize> {
+    passes
+        .enumerate()
+        .filter(|(_, (at, frame, size, own))| {
+            *own && *at >= mark && now.saturating_sub(*frame) <= MOST_FRESH_FRAMES && size[0] >= render[0] && size[1] >= render[1]
+        })
+        .max_by_key(|(_, (_, frame, ..))| *frame)
+        .map(|(at, _)| at)
+}
+
 /// Forgets the G-buffer seen: at the title's frame reset and when its upscaler context goes, the
 /// targets are made again (a stale one kept ray reconstruction off).
 pub(crate) fn clear() {
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    for target in &GUIDE_TARGETS {
-        target.store(0, Relaxed);
-    }
-    seen.clear();
+    let mut state = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    GUIDE_TARGETS.clear();
+    state.seen.clear();
+    state.main_dispatch = None;
+    publish(&state.seen);
 }
 
 fn pairs(seen: (usize, usize), dispatch: (usize, usize)) -> bool {
@@ -217,6 +309,37 @@ fn pick(seen: &[Sighting], now: u64, render: [u32; 2]) -> Result<usize, &'static
         .ok_or("no G-buffer pass wrote the dispatch's motion vectors and depth")
 }
 
+/// The newest pass of the dispatch's own vectors and depth that is older than [`FRESH_FRAMES`], at most `window`
+/// frames old and large enough. A pass that is not the dispatch's own is never taken this late.
+fn older(seen: &[Sighting], now: u64, render: [u32; 2], window: u64) -> Option<usize> {
+    seen.iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let age = now.saturating_sub(s.frame);
+            s.own && age > FRESH_FRAMES && age <= window && s.size[0] >= render[0] && s.size[1] >= render[1]
+        })
+        .min_by_key(|(_, s)| now.saturating_sub(s.frame))
+        .map(|(at, _)| at)
+}
+
+/// Whether the targets of an earlier frame's pass still are what they were: each there at the size seen, and with
+/// memory of its own (a shared pool's memory may have been written since by another texture).
+fn still_whole(size: [u32; 2], targets: [Option<([u64; 2], bool)>; 3]) -> Result<(), &'static str> {
+    for target in targets {
+        match target {
+            Some((now, _)) if now != [u64::from(size[0]), u64::from(size[1])] => {
+                return Err("an earlier G-buffer's target has another size now");
+            }
+            Some((_, true)) => return Err("an earlier G-buffer's target shares its memory"),
+            Some(_) => {}
+            None => return Err("a G-buffer target of a guide is gone"),
+        }
+    }
+    Ok(())
+}
+
+static OLDER_TAKEN: AtomicU64 = AtomicU64::new(0);
+
 static NOT_OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 fn not_own_taken(seen: (usize, usize), dispatch: (usize, usize), size: [u32; 2]) {
@@ -235,14 +358,74 @@ fn not_own_taken(seen: (usize, usize), dispatch: (usize, usize), size: [u32; 2])
     }
 }
 
-static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+struct PublishedTargets {
+    frame: AtomicU64,
+    slots: [AtomicUsize; 3],
+}
 
-/// The guide slot title resource `resource` is bound to in the G-buffer kept, while binds are watched.
-pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+impl PublishedTargets {
+    const fn empty() -> Self {
+        Self { frame: AtomicU64::new(0), slots: [const { AtomicUsize::new(0) }; 3] }
+    }
+
+    fn store(&self, frame: u64, slots: [usize; 3]) {
+        for (target, resource) in self.slots.iter().zip(slots) {
+            target.store(resource, Relaxed);
+        }
+        self.frame.store(frame, Release);
+    }
+
+    fn clear(&self) {
+        self.store(0, [0; 3]);
+    }
+
+    fn slot_of(&self, resource: usize, now: u64) -> Option<usize> {
+        let frame = self.frame.load(Acquire);
+        if now.saturating_sub(frame) > KNOWN_FRAMES {
+            return None;
+        }
+        self.slots.iter().position(|target| target.load(Relaxed) == resource)
+    }
+}
+
+static GUIDE_TARGETS: PublishedTargets = PublishedTargets::empty();
+
+/// The guide targets of every G-buffer in [`SEEN`], for [`guide_slot`] without its lock.
+static KEPT_TARGETS: [PublishedTargets; KEPT] = [const { PublishedTargets::empty() }; KEPT];
+
+/// Shows [`guide_slot`] the G-buffers kept. Called with [`SEEN`] locked.
+fn publish(all: &[Seen]) {
+    for (at, targets) in KEPT_TARGETS.iter().enumerate() {
+        match all.get(at) {
+            Some(seen) => targets.store(seen.frame, seen.slots),
+            None => targets.clear(),
+        }
+    }
+}
+
+/// Guides of another fresh G-buffer than [`GUIDE_TARGETS`] that [`guide_slot`] knew.
+static OTHER_PASS_GUIDES: AtomicU64 = AtomicU64::new(0);
+
+/// Non-main G-buffer binds passed over for the paired main view's guides ([`targets_bound`]).
+static OTHER_VIEW_PASSED: AtomicU64 = AtomicU64::new(0);
+
+fn guide_slot_at(resource: usize, now: u64) -> Option<usize> {
     if resource == 0 || !watching() {
         return None;
     }
-    GUIDE_TARGETS.iter().position(|target| target.load(Relaxed) == resource)
+    GUIDE_TARGETS.slot_of(resource, now).or_else(|| {
+        let slot = KEPT_TARGETS.iter().find_map(|targets| targets.slot_of(resource, now))?;
+        let known = OTHER_PASS_GUIDES.fetch_add(1, Relaxed) + 1;
+        if known.is_power_of_two() {
+            tracing::info!(slot, known, "DLSS Ray Reconstruction: a guide of another fresh G-buffer pass is kept");
+        }
+        Some(slot)
+    })
+}
+
+/// The guide slot title resource `resource` is bound to in a fresh G-buffer kept, while binds are watched.
+pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+    guide_slot_at(resource, crate::frame::current())
 }
 
 /// Whether a title entry taking a guide target to the undefined layout keeps the host layout: no discard flag
@@ -312,10 +495,24 @@ pub(crate) struct Guides {
     pub albedo_srgb: bool,
 }
 
-/// The guides for a `render`-sized scene; why not if there are none.
-pub(crate) fn guides(render: [u32; 2], vectors: usize, depth: usize) -> Result<Guides, &'static str> {
-    let all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let sightings: Vec<Sighting> = all
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Says why a dispatch found no fresh G-buffer: how old the newest pass of its own is, and whether one was bound
+/// since the upscaling before (the first 16, then at each doubling).
+fn missed(now: u64, newest_own: Option<u64>, bound_since_the_last: bool, why: &str) {
+    let missed = MISSED.fetch_add(1, Relaxed) + 1;
+    if missed <= 16 || missed.is_power_of_two() {
+        let age = newest_own.map(|frame| now.saturating_sub(frame));
+        tracing::info!(?age, bound_since_the_last, why, missed, "DLSS Ray Reconstruction: no fresh G-buffer for a dispatch");
+    }
+}
+
+/// The guides for a `render`-sized scene; why not if there are none. `window` is how many frames old the pass may
+/// be ([`window`]).
+pub(crate) fn guides(render: [u32; 2], vectors: usize, depth: usize, window: u64) -> Result<Guides, &'static str> {
+    let mut state = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let sightings: Vec<Sighting> = state
+        .seen
         .iter()
         .map(|s| Sighting {
             frame: s.frame,
@@ -323,21 +520,58 @@ pub(crate) fn guides(render: [u32; 2], vectors: usize, depth: usize) -> Result<G
             own: pairs((s.vectors, s.depth), (vectors, depth)),
         })
         .collect();
-    let at = pick(&sightings, crate::frame::current(), render)?;
-    let seen = &all[at];
-    if !sightings[at].own {
-        not_own_taken((seen.vectors, seen.depth), (vectors, depth), seen.size);
+    let now = crate::frame::current();
+    let mark = LOOKUPS.fetch_add(1, Relaxed);
+    let (at, age) = match pick(&sightings, now, render) {
+        Ok(at) => (at, None),
+        Err(why) => {
+            let all = || state.seen.iter().zip(&sightings);
+            let since = bound_since(all().map(|(s, seen)| (s.mark, s.frame, s.size, seen.own)), mark, now, render);
+            missed(now, all().filter(|(_, seen)| seen.own).map(|(s, _)| s.frame).max(), since.is_some(), why);
+            match since.filter(|_| this_frame_on()) {
+                Some(at) => (at, None),
+                None => {
+                    let at = older(&sightings, now, render, window).ok_or(why)?;
+                    (at, Some(now.saturating_sub(sightings[at].frame)))
+                }
+            }
+        }
+    };
+    let own = sightings[at].own;
+    let (seen_frame, seen_slots, albedo_srgb, seen_vectors, seen_depth, seen_size) = {
+        let seen = &state.seen[at];
+        (seen.frame, seen.slots, seen.albedo_srgb, seen.vectors, seen.depth, seen.size)
+    };
+    if !own {
+        not_own_taken((seen_vectors, seen_depth), (vectors, depth), seen_size);
     }
-    let targets = seen.slots.map(|s| s as This);
+    let targets = seen_slots.map(|s| s as This);
     if targets.iter().any(|&t| !crate::resource::is_resource(t)) {
         return Err("a G-buffer target of a guide is gone");
     }
-    for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
-        target.store(resource, Relaxed);
+    if let Some(age) = age {
+        still_whole(
+            seen_size,
+            targets.map(|t| {
+                crate::resource::host_resource(t).map(|r| {
+                    // SAFETY: a plain query on a live texture.
+                    let desc = unsafe { r.GetDesc() };
+                    ([desc.Width, u64::from(desc.Height)], crate::poolheap::pooled(&r))
+                })
+            }),
+        )?;
+        let taken = OLDER_TAKEN.fetch_add(1, Relaxed) + 1;
+        if taken <= 8 || taken.is_power_of_two() {
+            tracing::info!(age, taken, "DLSS Ray Reconstruction: goes on with the guides of an earlier frame (LARP_RR_FRESH_FRAMES)");
+        }
     }
+    if own {
+        state.main_dispatch = Some((vectors, depth));
+    }
+    GUIDE_TARGETS.store(seen_frame, seen_slots);
     Ok(Guides {
         targets,
-        albedo_srgb: seen.albedo_srgb,
+        albedo_srgb,
     })
 }
 
@@ -483,25 +717,25 @@ mod tests {
     }
 
     fn pass(frame: u64, size: [u32; 2], vectors: usize) -> Seen {
-        Seen { slots: [vectors + 1, vectors + 2, vectors + 3], albedo_srgb: true, size, frame, vectors, depth: vectors + 4 }
+        Seen { slots: [vectors + 1, vectors + 2, vectors + 3], albedo_srgb: true, size, frame, mark: 0, vectors, depth: vectors + 4 }
     }
 
     #[test]
     fn smaller_passes_of_the_same_frame_never_evict_the_scenes_gbuffer() {
         let mut all = Vec::new();
-        keep(&mut all, pass(100, [2560, 1440], 0x1000));
+        keep(&mut all, pass(100, [2560, 1440], 0x1000), None);
         for probe in 0..2 * KEPT {
-            keep(&mut all, pass(100, [512 + 64 * probe as u32, 512], 0x2000 + 0x10 * probe));
+            keep(&mut all, pass(100, [512 + 64 * probe as u32, 512], 0x2000 + 0x10 * probe), None);
         }
         assert_eq!(all.len(), KEPT);
         assert!(all.iter().any(|s| s.vectors == 0x1000 && s.size == [2560, 1440]));
         assert!(!all.iter().any(|s| s.vectors == 0x2000));
 
-        keep(&mut all, pass(100, [64, 64], 0x4000));
+        keep(&mut all, pass(100, [64, 64], 0x4000), None);
         assert!(!all.iter().any(|s| s.vectors == 0x4000));
         assert!(all.iter().any(|s| s.vectors == 0x1000));
 
-        keep(&mut all, pass(100, [2560, 1440], 0x1000));
+        keep(&mut all, pass(100, [2560, 1440], 0x1000), None);
         assert_eq!(all.len(), KEPT);
         assert_eq!(all.iter().filter(|s| s.vectors == 0x1000).count(), 1);
     }
@@ -509,21 +743,200 @@ mod tests {
     #[test]
     fn a_newer_frame_evicts_the_oldest_then_the_smallest_pass() {
         let mut all = Vec::new();
-        keep(&mut all, pass(99, [2560, 1440], 0x1000));
+        keep(&mut all, pass(99, [2560, 1440], 0x1000), None);
         for probe in 1..KEPT {
-            keep(&mut all, pass(100, [512, 512], 0x2000 + 0x10 * probe));
+            keep(&mut all, pass(100, [512, 512], 0x2000 + 0x10 * probe), None);
         }
-        keep(&mut all, pass(101, [256, 256], 0x3000));
+        keep(&mut all, pass(101, [256, 256], 0x3000), None);
         assert!(!all.iter().any(|s| s.vectors == 0x1000));
         assert!(all.iter().any(|s| s.vectors == 0x3000));
 
         let mut all = Vec::new();
         for probe in 0..KEPT {
-            keep(&mut all, pass(100, [256 + 64 * probe as u32, 256], 0x2000 + 0x10 * probe));
+            keep(&mut all, pass(100, [256 + 64 * probe as u32, 256], 0x2000 + 0x10 * probe), None);
         }
-        keep(&mut all, pass(100, [2560, 1440], 0x1000));
+        keep(&mut all, pass(100, [2560, 1440], 0x1000), None);
         assert!(all.iter().any(|s| s.vectors == 0x1000));
         assert!(!all.iter().any(|s| s.vectors == 0x2000));
         assert_eq!(all.len(), KEPT);
+    }
+
+    #[test]
+    fn mirror_or_door_view_cannot_evict_main_pass_in_keep() {
+        let main = Some((0x1000, 0x1004));
+        let mut all = Vec::new();
+        keep(&mut all, pass(100, [1920, 1080], 0x1000), main);
+        for extra in 0..2 * KEPT {
+            keep(&mut all, pass(100, [2560 + 64 * extra as u32, 1440], 0x2000 + 0x10 * extra), main);
+        }
+        assert_eq!(all.len(), KEPT);
+        assert!(all.iter().any(|s| s.vectors == 0x1000), "main pass stays kept");
+        assert!(!all.iter().any(|s| s.vectors == 0x2000), "oldest non-main pass is evicted");
+
+        // Equal-size non-main pass on the same frame cannot displace main either.
+        let mut all = Vec::new();
+        keep(&mut all, pass(100, [1920, 1080], 0x1000), main);
+        for extra in 1..KEPT {
+            keep(&mut all, pass(100, [1920, 1080], 0x2000 + 0x10 * extra), main);
+        }
+        keep(&mut all, pass(100, [1920, 1080], 0x3000), main);
+        assert!(all.iter().any(|s| s.vectors == 0x1000), "main pass resists equal-size eviction");
+
+        // A main pass can evict a larger non-main pass on the same frame.
+        let mut all = Vec::new();
+        for extra in 0..KEPT {
+            keep(&mut all, pass(100, [3840, 2160], 0x2000 + 0x10 * extra), main);
+        }
+        keep(&mut all, pass(100, [1920, 1080], 0x1000), main);
+        assert!(all.iter().any(|s| s.vectors == 0x1000), "main pass evicts larger non-main pass");
+        assert!(!all.iter().any(|s| s.vectors == 0x2000));
+    }
+
+    #[test]
+    fn a_pass_bound_since_the_last_upscaling_is_this_frames_however_old_the_count_says() {
+        let render = [1280, 720];
+        // (mark, frame, size, own): bound before the last upscaling, since it, too small, another pass's.
+        let passes = [(4, 90, [1280, 720], true), (5, 88, [1920, 1080], true), (5, 91, [640, 360], true), (5, 92, [1280, 720], false)];
+        assert_eq!(bound_since(passes.into_iter(), 5, 92, render), Some(1));
+        assert_eq!(bound_since(passes.into_iter(), 6, 92, render), None);
+        // Bound since the last upscaling, but that was before a load.
+        assert_eq!(bound_since(passes.into_iter(), 5, 88 + MOST_FRESH_FRAMES, render), Some(1));
+        assert_eq!(bound_since(passes.into_iter(), 5, 88 + MOST_FRESH_FRAMES + 1, render), None);
+    }
+
+    #[test]
+    fn an_earlier_pass_is_taken_only_inside_the_window_and_only_if_own() {
+        let render = [1707, 960];
+        let at = |frame, size, own| Sighting { frame, size, own };
+        let own = |age: u64| at(100 - age, [1707, 960], true);
+        assert_eq!(older(&[own(2)], 100, render, 3), Some(0));
+        assert_eq!(older(&[own(3)], 100, render, 3), Some(0));
+        assert_eq!(older(&[own(4)], 100, render, 3), None);
+        assert_eq!(older(&[own(2)], 100, render, FRESH_FRAMES), None);
+        assert_eq!(older(&[at(98, [1707, 960], false)], 100, render, 3), None);
+        assert_eq!(older(&[at(98, [1280, 720], true)], 100, render, 3), None);
+        assert_eq!(older(&[own(3), own(2)], 100, render, 3), Some(1));
+    }
+
+    #[test]
+    fn a_cut_takes_no_earlier_pass_and_unset_is_two_frames() {
+        assert_eq!(window(3, false), 3);
+        assert_eq!(window(3, true), FRESH_FRAMES);
+        assert_eq!(window(FRESH_FRAMES, false), FRESH_FRAMES);
+        assert_eq!(fresh_frames_from(None), OWN_FRAMES);
+        assert_eq!(window(fresh_frames_from(None), true), FRESH_FRAMES);
+        assert_eq!(fresh_frames_from(Some("0")), FRESH_FRAMES);
+        assert_eq!(fresh_frames_from(Some("1")), FRESH_FRAMES);
+        assert_eq!(fresh_frames_from(Some("on")), OWN_FRAMES);
+        assert_eq!(fresh_frames_from(Some(" 3 ")), 3);
+        assert_eq!(fresh_frames_from(Some("500")), MOST_FRESH_FRAMES);
+    }
+
+    #[test]
+    fn earlier_targets_must_be_there_at_their_size_with_memory_of_their_own() {
+        let size = [1488, 832];
+        let good = Some(([1488, 832], false));
+        assert!(still_whole(size, [good, good, good]).is_ok());
+        assert!(still_whole(size, [good, None, good]).is_err());
+        assert!(still_whole(size, [good, good, Some(([1280, 720], false))]).is_err());
+        assert!(still_whole(size, [Some(([1488, 832], true)), good, good]).is_err());
+    }
+
+    #[test]
+    fn all_fresh_gbuffers_are_protected_and_stale_ones_expire() {
+        let _watch = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        watch(true);
+        let now = 500;
+        let main = pass(now, [2560, 1440], 0x1000);
+        let mirror = pass(now, [2560, 1440], 0x2000);
+        let main_slot1 = main.slots[1];
+        let mirror_slot1 = mirror.slots[1];
+        GUIDE_TARGETS.store(main.frame, main.slots);
+        publish(&[main, mirror]);
+
+        assert_eq!(guide_slot_at(main_slot1, now), Some(1));
+        assert_eq!(guide_slot_at(mirror_slot1, now), Some(1));
+        assert_eq!(guide_slot_at(main_slot1, now + KNOWN_FRAMES), Some(1));
+        assert_eq!(guide_slot_at(mirror_slot1, now + KNOWN_FRAMES), Some(1));
+        assert_eq!(guide_slot_at(main_slot1, now + KNOWN_FRAMES + 1), None);
+        assert_eq!(guide_slot_at(mirror_slot1, now + KNOWN_FRAMES + 1), None);
+
+        watch(false);
+        clear();
+        assert_eq!(guide_slot_at(main_slot1, now), None);
+        assert_eq!(guide_slot_at(mirror_slot1, now), None);
+    }
+
+    #[test]
+    fn mirror_or_door_view_does_not_displace_main_guide_targets() {
+        const D32_FLOAT: u32 = 40;
+        const TARGET: u32 = 0x1;
+        const DEPTH: u32 = 0x2;
+        let _watch = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        watch(true);
+
+        let mut memories = Vec::new();
+        let mut resources = Vec::new();
+        let mut make = |format: u32, flags: u32, size: [u32; 2]| -> usize {
+            let mem = crate::resource::Memory::zeroed(1 << 16, 1 << 16).expect("title memory");
+            let addr = mem.address();
+            let tex = crate::resource::texture_at_address_for_test(addr, format, flags, size) as usize;
+            memories.push(mem);
+            resources.push(tex);
+            tex
+        };
+        let mut make_set = |size: [u32; 2]| -> ([usize; 8], usize) {
+            let mut slots = [0usize; 8];
+            slots[0] = make(RGBA8_UNORM_SRGB, TARGET, size);
+            slots[1] = make(RGBA8_UNORM, TARGET, size);
+            slots[2] = make(RGBA8_UNORM, TARGET, size);
+            slots[4] = make(RG16_FLOAT, TARGET, size);
+            let depth = make(D32_FLOAT, DEPTH, size);
+            (slots, depth)
+        };
+
+        let formats = [29, 28, 28, 28, 34, 28, 0, 0, 45];
+        let (main_slots, main_depth) = make_set([64, 48]);
+        let (mirror_slots, mirror_depth) = make_set([64, 48]);
+        let (larger_slots, larger_depth) = make_set([96, 64]);
+        let make_seen = |s: &[usize; 8], depth: usize, size: [u32; 2]| Seen {
+            slots: [s[0], s[1], s[2]],
+            albedo_srgb: true,
+            size,
+            frame: crate::frame::current(),
+            mark: 0,
+            vectors: s[MOTION_SLOT],
+            depth,
+        };
+
+        // Before the first guides() dispatch establishes main_dispatch, both fresh passes are still protected.
+        record_seen(make_seen(&main_slots, main_depth, [64, 48]), &formats);
+        record_seen(make_seen(&mirror_slots, mirror_depth, [64, 48]), &formats);
+        assert_eq!(guide_slot(main_slots[1]), Some(1), "main view protected via KEPT_TARGETS before first dispatch");
+        assert_eq!(guide_slot(mirror_slots[1]), Some(1), "mirror view protected before first dispatch");
+
+        // After guides() pairs the main view, mirror/door views must not displace GUIDE_TARGETS.
+        let picked = guides([64, 48], main_slots[MOTION_SLOT], main_depth, FRESH_FRAMES);
+        assert!(picked.is_ok(), "main pass guides resolve");
+
+        record_seen(make_seen(&mirror_slots, mirror_depth, [64, 48]), &formats);
+        record_seen(make_seen(&larger_slots, larger_depth, [96, 64]), &formats);
+
+        let now = crate::frame::current();
+        assert_eq!(GUIDE_TARGETS.slot_of(main_slots[1], now), Some(1), "main view keeps GUIDE_TARGETS");
+        assert_eq!(GUIDE_TARGETS.slot_of(mirror_slots[1], now), None, "same-size mirror does not displace GUIDE_TARGETS");
+        assert_eq!(GUIDE_TARGETS.slot_of(larger_slots[1], now), None, "larger view does not displace GUIDE_TARGETS");
+        assert_eq!(guide_slot(main_slots[1]), Some(1));
+        assert_eq!(guide_slot(mirror_slots[1]), Some(1));
+        assert_eq!(guide_slot(larger_slots[1]), Some(1));
+
+        watch(false);
+        clear();
+        for title in resources {
+            crate::resource::release_paging_test_texture(title as This);
+        }
+        memories.into_iter().for_each(std::mem::forget);
     }
 }

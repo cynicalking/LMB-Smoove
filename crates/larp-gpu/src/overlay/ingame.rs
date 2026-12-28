@@ -441,6 +441,20 @@ pub fn tick() -> Replays {
     replays
 }
 
+/// Gives the shell the values another menu left the settings with.
+pub fn take_held(held: Settings) {
+    let mut state = lock();
+    if let Some(o) = state.as_mut() {
+        o.shell.take_held(held, now());
+    }
+    publish(state.as_ref());
+}
+
+/// The settings saved for the next start; `None` before there is an overlay.
+pub fn pending_restart() -> Option<larp_ingame_ui::restart::PendingSet> {
+    lock().as_ref().map(|o| o.shell.pending_restart())
+}
+
 /// Whether presents may tear, which a variable-refresh display follows.
 pub fn variable_refresh() -> bool {
     crate::host::tearing_allowed()

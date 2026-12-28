@@ -48,7 +48,9 @@ pub(crate) struct Code {
     /// rule.)
     pub len: usize,
     pub fnv: u64,
-    /// The bytes replaced, `from..to`: `words`, then `s_nop` up to `to`.
+    /// The bytes replaced, `from..to`: `words`, then `s_nop` up to `to`. An entry starting at
+    /// `len` appends a stretch behind the program's end, reached by a jump an entry before it
+    /// makes.
     pub from: usize,
     pub to: usize,
     pub words: &'static [u32],
@@ -66,25 +68,53 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+/// GI Ultra's screen probes at 8 pixels (from FiXaFAiL's Legend by way of Fidelity,
+/// GPL-3.0-or-later): the two programs that read the 16-pixel depth maps by the probe's cell.
+const GI_ULTRA_PROBES: &[Code] = include!("by_hash/gi_ultra_probes.rs");
+
+/// The two programs that write the GI's ray words, for probes past 65,535: see
+/// `emit/probe_words.rs`, which changes the programs that read them by the shape of their code
+/// (from Fidelity).
+const PROBE_WORD_WRITERS: &[Code] = include!("by_hash/probe_words.rs");
+
+/// The rules of [`CODE`], [`GI_ULTRA_PROBES`] and [`PROBE_WORD_WRITERS`] for a program's GFX10
+/// code as stored, on this host, in the tables' order: a program may have several, each a
+/// stretch of its own.
+fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + use<> {
+    code_rules_keyed(code.len(), code_key(code))
+}
+
+fn code_rules_keyed(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
+        .chain(GI_ULTRA_PROBES)
+        .chain(PROBE_WORD_WRITERS)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+/// this host; `vgprs` is the program's VGPR count.
+pub(crate) fn replace_code(code: &mut Vec<u8>, vgprs: u16) {
+    let rules = code_rules(code);
     super::sites::sun_shadows::patch_code(code);
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        apply(code, rule);
+    }
+    // The readers of the GI's ray words, by the shape of their code, on the code as the rules
+    // above leave it.
+    if let Some(plan) = super::probe_words::plan(code, vgprs) {
+        super::probe_words::widen(code, &plan);
+    }
+}
+
+fn apply(code: &mut Vec<u8>, rule: &Code) {
+    if rule.from == rule.len {
+        debug_assert_eq!(code.len(), rule.len);
+        code.resize(rule.to, 0);
+    }
+    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -1016,6 +1046,8 @@ const RT_COMMITTED_GUARD_TAG: u64 = 46;
 const SCOPED_TAG: u64 = 0x7363_6f70_6564_7631;
 const OVERRIDE_TAG: u64 = 0x6f76_6572_7269_6431;
 const BLACKWELL_CLIFF_TAG: u64 = 52;
+/// A footage blend for the RenoDX mod's tone mappers ([`super::footage`]).
+const FOOTAGE_TAG: u64 = 53;
 const SUN_SHADOWS_TAG: u64 = 0x5355_4e5f_4c45_4146;
 const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
@@ -1059,6 +1091,7 @@ const TOP_LEVEL_TAGS: &[u64] = &[
     OVERRIDE_TAG,
     BLACKWELL_CLIFF_TAG,
     SUN_SHADOWS_TAG,
+    FOOTAGE_TAG,
 ];
 
 fn scoped_gates(
@@ -1066,18 +1099,22 @@ fn scoped_gates(
     features: crate::gfx10::Features,
     h: u64,
     sited: bool,
-) -> [(&'static str, bool); 16] {
+) -> [(&'static str, bool); 18] {
     let raw = raw_sites::scoped_rr_raw(h).is_some();
     let all = program.is_none() || sited;
     let sun = all || super::sites::sun_shadows::rules(h).is_some();
+    let footage = super::footage::listed(h);
     let ms = program.is_none_or(|p| p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_)));
     let cs64 = program.is_none_or(|p| matches!(p.io, crate::native::StageIo::Cs(_)) && p.wave64);
     let wave32_cs64 = cs64 && (super::lower::host_max_wave() == 0 || super::lower::host_uses_wave32());
     [
         ("emit/by_hash/rr_raw.rs", raw),
         ("emit/lower/rr_raw.rs", raw),
-        ("emit/hdr_join.rs", all || super::hdr_join::needs_layer_constants(h) || super::hdr_join::finite_composite(h)),
-        ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
+        // (the footage is found with the composite's helpers)
+        ("emit/composite.rs", all || super::composite::PROGRAMS.contains(&h) || footage),
+        ("emit/footage.rs", all || footage),
+        ("emit/join.rs", all || footage),
+        ("emit/lower/footage.rs", all || footage),
         ("emit/alike.rs", all || lowering_of(h).alike),
         ("emit/bitcode/mesh_fold.rs", all || ms),
         ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
@@ -1131,7 +1168,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
+    // [`CODE`], [`GI_ULTRA_PROBES`] and [`PROBE_WORD_WRITERS`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
@@ -1340,12 +1377,20 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         }
     });
     any |= feed_scoped(&scoped_gates(program.as_ref(), features, h, sited), &mut f);
+    // BEGIN window shader scope
+    // This extension only ever runs on exact container hashes, including at sited programs.
+    if super::lower::window_rooms::affected(h) {
+        any |= feed_scoped(&[("emit/window_rooms.rs", true)], &mut f);
+    }
+    // END window shader scope
     any |= feed_override(tune_table::override_for(h), &mut f);
-    if let Some(tag) = super::hdr_join::cache_tag(h) {
-        f.u64(tag);
-        if tag == 41 {
-            f.list(super::hdr_join::digest(), |f, &b| f.u64(u64::from(b)));
-        }
+    if super::composite::vignette_switched(h) {
+        f.u64(43);
+        any = true;
+    }
+    if super::footage::joined(h) {
+        f.u64(FOOTAGE_TAG);
+        f.bytes(super::footage::digest());
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -2191,7 +2236,8 @@ mod scoped_cache_tests {
     #[test]
     fn scoped_gates_cover_every_scoped_source_and_open_all_when_unsure() {
         let names: Vec<&str> = scoped_gates(None, Features::default(), 0, false).iter().map(|g| g.0).collect();
-        assert_eq!(names, crate::scoped_sources());
+        assert_eq!(names, &crate::scoped_sources()[..names.len()]);
+        assert_eq!(&crate::scoped_sources()[names.len()..], &["emit/window_rooms.rs"]);
         let conservative = |gates: &[(&str, bool)]| {
             for &(name, open) in gates {
                 assert_eq!(open, !name.ends_with("/rr_raw.rs"), "{name}");
@@ -2329,6 +2375,123 @@ mod water_fallback_tests {
         }
     }
 
+    /// Check both program keys, the bounds of each edit and the absence of overlapping rules.
+    #[test]
+    fn gi_ultra_probe_rules_are_for_their_two_programs() {
+        let programs = [(488960, 0xcd23_0f7c_c5d9_725e, 6), (333760, 0x8631_d364_a1b0_2e46, 2)];
+        assert_eq!(GI_ULTRA_PROBES.len(), 8);
+        for (len, fnv, n) in programs {
+            assert_eq!(code_rules_keyed(len, fnv).count(), n);
+            assert!(!CODE.iter().any(|r| r.len == len && r.fnv == fnv));
+            assert_eq!(code_rules_keyed(len, fnv ^ 1).count(), 0);
+            assert_eq!(code_rules_keyed(len + 4, fnv).count(), 0);
+        }
+        for (i, r) in GI_ULTRA_PROBES.iter().enumerate() {
+            let at = format!("{:#018x} at {:#x}", r.fnv, r.from);
+            assert!(r.every_host, "{at}");
+            assert!(r.from < r.to && r.from % 4 == 0 && r.to % 4 == 0, "{at}");
+            assert!(r.to <= r.len || r.from == r.len, "{at}: neither in the code nor right behind it");
+            assert!(r.words.len() * 4 <= r.to - r.from, "{at}: too many words");
+            for b in &GI_ULTRA_PROBES[i + 1..] {
+                assert!(r.fnv != b.fnv || r.to <= b.from || b.to <= r.from, "{at}: overlaps {:#x}", b.from);
+            }
+        }
+    }
+
+    /// The stretch behind a program's end is reached from the place it stands in for and leads back
+    /// to the instruction after it: in a program of the same length that does nothing else, the
+    /// decoder walks the jump, the stretch and the way back, and from there to the end.
+    #[test]
+    fn gi_ultra_probe_stretches_behind_the_end_lead_back() {
+        use crate::gfx10::{Flow, control, decode};
+        for (len, fnv, from, back) in
+            [(488960, 0xcd23_0f7c_c5d9_725e, 0x2f8, 0x34c), (333760, 0x8631_d364_a1b0_2e46, 0xc50, 0xc68)]
+        {
+            let mut code: Vec<u8> = S_NOP.to_le_bytes().repeat(len / 4);
+            code[len - 4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+            for rule in code_rules_keyed(len, fnv) {
+                apply(&mut code, rule);
+            }
+            let list = decode(&code).unwrap();
+            let jumps: Vec<(usize, usize)> = list
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.name() == Some("s_setpc_b64"))
+                .map(|(n, i)| match control(i, code.len(), |at| list[..n].iter().rfind(|b| b.offset < at)).unwrap() {
+                    Flow::Jump(to) => (i.offset, to),
+                    flow => panic!("{:#x}: {flow:?}", i.offset),
+                })
+                .collect();
+            assert_eq!(jumps, [(from + 16, len), (code.len() - 4, back)], "{fnv:#018x}");
+            // The decoder must skip the displaced instructions and still reach the end.
+            assert!(!list.iter().any(|i| (from + 20..back).contains(&i.offset)));
+            assert!(list.iter().any(|i| i.offset == back) && list.iter().any(|i| i.offset == len - 4));
+            let last = list.last().unwrap();
+            assert_eq!(last.offset + 4, code.len());
+        }
+    }
+
+    /// The writers' two programs: two entries each, the place of the title's `v_lshl_or_b32` and a
+    /// stretch right behind the end.
+    #[test]
+    fn probe_word_writer_rules_are_for_their_two_programs() {
+        let programs = [(832, 0xeca1_ab38_357c_1ded, 0x274), (2240, 0x58e1_9861_3341_7299, 0x7cc)];
+        assert_eq!(PROBE_WORD_WRITERS.len(), 4);
+        for (len, fnv, at) in programs {
+            let rules: Vec<&Code> = code_rules_keyed(len, fnv).collect();
+            assert_eq!(rules.len(), 2);
+            assert!(!CODE.iter().chain(GI_ULTRA_PROBES).any(|r| r.len == len && r.fnv == fnv));
+            assert_eq!(code_rules_keyed(len, fnv ^ 1).count(), 0);
+            assert_eq!(code_rules_keyed(len + 4, fnv).count(), 0);
+            assert_eq!((rules[0].from, rules[0].to), (at, at + 8));
+            assert_eq!((rules[1].from, rules[1].to), (len, len + 36));
+            for r in rules {
+                assert!(r.every_host);
+                assert!(r.words.len() * 4 <= r.to - r.from);
+            }
+        }
+    }
+
+    /// In a program of the writer's length that holds the title's packing and nothing else, the
+    /// entries give the title's word below probe 65,536 and the wider one past it, change no
+    /// register but the two the moves after it write, and the readers' unpacking
+    /// (`probe_words`) gives back the probe and the ray.
+    #[test]
+    fn probe_word_writers_write_the_wider_form_past_65535() {
+        use super::super::probe_words::{MARK, run};
+        for (len, fnv, at) in [(832, 0xeca1_ab38_357c_1ded, 0x274), (2240, 0x58e1_9861_3341_7299, 0x7cc)] {
+            let mut code: Vec<u8> = S_NOP.to_le_bytes().repeat(len / 4);
+            code[len - 4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+            // v_lshl_or_b32 v0, v2, 16, v1
+            code[at..at + 8].copy_from_slice(&[0xD76F_0000u32, 0x0405_2102].map(u32::to_le_bytes).concat());
+            let title = code.clone();
+            for rule in code_rules_keyed(len, fnv) {
+                apply(&mut code, rule);
+            }
+            assert_eq!(code.len(), len + 36);
+            assert_eq!(code[..at], title[..at]);
+            assert_eq!(code[at + 8..len], title[at + 8..]);
+            for (probe, ray) in [(0, 0), (1, 127), (65_535, 64), (65_536, 0), (77_399, 127), (518_399, 5), ((1 << 20) - 1, 127)] {
+                let mut v = [0x5555_5555u32; 256];
+                (v[1], v[2]) = (probe, ray);
+                let mut want = v;
+                run(&title, at, at + 8, &mut want);
+                run(&code, at, at + 8, &mut v);
+                if probe < 1 << 16 {
+                    assert_eq!(v[0], want[0], "{probe} {ray}");
+                    assert_eq!(v[0], probe | ray << 16);
+                } else {
+                    assert_eq!(v[0], MARK | ray << 20 | probe, "{probe} {ray}");
+                }
+                for r in (0..256).filter(|&r| r != 0 && r != 2) {
+                    assert_eq!(v[r], want[r], "v{r}");
+                }
+                let s = 16 + 4 * (v[0] >> 31);
+                assert_eq!((v[0] & ((1 << s) - 1), (v[0] & 0x7FFF_FFFF) >> s), (probe, ray));
+            }
+        }
+    }
+
     #[test]
     fn water_code_patches_match_only_water_resolve_and_do_not_overlap() {
         const WATER_LEN: usize = 78528;
@@ -2357,7 +2520,7 @@ mod water_fallback_tests {
         }
         // Unrelated code of the same length is left untouched.
         let mut unrelated = vec![0u8; WATER_LEN];
-        replace_code(&mut unrelated);
+        replace_code(&mut unrelated, 256);
         assert!(unrelated.iter().all(|&b| b == 0));
     }
 
@@ -2368,8 +2531,8 @@ mod water_fallback_tests {
             .iter()
             .filter(|r| r.fnv == FULL_RES_FNV)
             .collect();
-        assert_eq!(rules.len(), 2);
-        // Both code.rs patches replace exact-length ranges before 0x631c / 0x6324,
+        assert_eq!(rules.len(), 3);
+        // The code.rs patches replace exact-length ranges before 0x631c / 0x6324,
         // so the EXEC restore at 0x6318, v1=0 at 0x631c, and LDS[0] read at 0x6324
         // remain at their exact offsets.
         for r in rules {

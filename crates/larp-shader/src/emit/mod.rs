@@ -133,7 +133,8 @@ mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod interphigh;
-pub mod hdr_join;
+pub mod composite;
+pub mod footage;
 mod join;
 mod lower;
 mod made;
@@ -170,6 +171,9 @@ pub use shader::{
     FLAT_TABLE_MAX_ENTRIES, FLAT_TABLE_SPACE, MAX_FLAT_TABLES_COMPUTE, MAX_FLAT_TABLES_GRAPHICS,
     MAX_STATIC_SRVS, MAX_STATIC_SRVS_CS, MAX_STATIC_SRVS_MAX, MAX_STATIC_SRVS_PS, MAX_STATIC_UAVS,
     PROMO_CBV_MAX_BYTES, PROMO_CBV_SPACE, PromoCbv, STATIC_VIEW_SPACE, StaticView,
+    // BEGIN window shader scope
+    USER_WINDOW_NIGHT,
+    // END window shader scope
     TABLE_SLOT_MASK, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE, stage_max_promo,
     stage_max_static_srvs,
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -767,6 +771,7 @@ pub fn container_digest(container: &[u8]) -> [u8; 16] {
 
 pub use store_provenance::{StoreKind, StoreProvenance};
 
+mod probe_words;
 mod store_provenance;
 
 /// A translated shader and what the host binds for it.

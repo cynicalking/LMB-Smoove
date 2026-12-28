@@ -434,10 +434,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let info = &mut *(l.0 as *mut MINMAXINFO);
                 let scale = GetDpiForWindow(hwnd).max(96) as i32;
                 let area = work_area(Some(hwnd));
-                info.ptMaxTrackSize.x = info.ptMaxTrackSize.x.max(1400 * scale / 96);
+                info.ptMaxTrackSize.x = info.ptMaxTrackSize.x.max(1620 * scale / 96);
                 info.ptMaxTrackSize.y = info.ptMaxTrackSize.y.max(920 * scale / 96);
                 info.ptMinTrackSize = POINT {
-                    x: (1024 * scale / 96).min(area.right - area.left),
+                    x: (1120 * scale / 96).min(area.right - area.left),
                     y: (680 * scale / 96).min(area.bottom - area.top),
                 };
                 LRESULT(0)
@@ -492,12 +492,14 @@ impl Surface {
                 lpszClassName: class,
                 lpfnWndProc: Some(proc),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
+                // The program's own icon (`build.rs`), for the title bar and Alt+Tab.
+                hIcon: LoadIconW(Some(instance), windows::core::PCWSTR(1 as *const u16)).unwrap_or_default(),
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
             let dpi = GetDpiForSystem() as i32;
             let mut r = RECT {
-                right: 1280 * dpi / 96,
+                right: 1492 * dpi / 96,
                 bottom: 800 * dpi / 96,
                 ..Default::default()
             };
@@ -516,7 +518,7 @@ impl Surface {
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
-                w!("LMB Launcher"),
+                w!("LMB Smoove"),
                 WS_OVERLAPPEDWINDOW,
                 area.left + (area.right - area.left - width) / 2,
                 area.top + (area.bottom - area.top - height) / 2,
@@ -906,7 +908,7 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
             Action::PickPresetImport => {
                 let filters = [
                     COMDLG_FILTERSPEC {
-                        pszName: w!("LMB Presets (.toml)"),
+                        pszName: w!("LMB Smoove presets (.toml)"),
                         pszSpec: w!("*.toml"),
                     },
                     COMDLG_FILTERSPEC {

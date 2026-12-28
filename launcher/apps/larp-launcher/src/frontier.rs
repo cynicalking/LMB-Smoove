@@ -2424,7 +2424,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut cfg = LmbConfig::default();
         cfg.display.vsync = true;
-        cfg.display.set_hdr_brightness(1.5);
         cfg.graphics.sharpen_mode = "cas".into();
         cfg.display.frame_pacing = "auto_vrr".into();
         let mut host = Host::default();
@@ -2434,7 +2433,6 @@ mod tests {
             "LARP_VSYNC",
             "LARP_SHARPEN_MODE",
             "LARP_SHARPENING",
-            "LARP_HDR_BRIGHTNESS",
         ] {
             assert!(!vars.contains_key(key));
             cfg.overrides.insert(key.into(), "1".into());
@@ -2448,7 +2446,6 @@ mod tests {
             "LARP_VSYNC",
             "LARP_SHARPEN_MODE",
             "LARP_SHARPENING",
-            "LARP_HDR_BRIGHTNESS",
         ] {
             assert_eq!(vars[key], "1");
         }

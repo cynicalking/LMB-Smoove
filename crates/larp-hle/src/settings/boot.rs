@@ -675,7 +675,8 @@ mod tests {
         };
         for preset in BUILTIN_PRESETS
             .iter()
-            .filter(|p| matches!(p.name.as_str(), "ps5_pro" | "high_end_pc"))
+            // (The PS5 Pro has neither Ray Reconstruction nor raw reflections, so its preset has none.)
+            .filter(|p| p.name == "high_end_pc")
         {
             let mut doc = LmbDoc::new();
             apply_preset(&mut doc, preset);
@@ -751,7 +752,8 @@ mod tests {
             ("fg_backend = \"mvfg\"\nfg_multiplier = \"2x\"", caps, [Some("mvfg"), Some("mvfg"), Some("2x"), Some("0"), Some("on")]),
             ("frame_generator = \"mvfg\"\nframe_generation = \"6x\"", caps, [Some("mvfg"), Some("mvfg"), Some("6x"), Some("0"), Some("on")]),
             ("fg_backend = \"fsr\"\nfg_multiplier = \"2x\"\nlatency_mode = \"reflex_boost\"", caps, [Some("fsr"), None, Some("2x"), Some("0"), Some("boost")]),
-            ("upscaler = \"xess\"\nfg_backend = \"xess\"\nfg_multiplier = \"6x\"", intel, [Some("xess"), None, Some("4x"), Some("4"), Some("off")]),
+            // XeSS frame generation of the layer's own is gone from the settings: a file that names it gets Auto's.
+            ("upscaler = \"xess\"\nfg_backend = \"xess\"\nfg_multiplier = \"6x\"", intel, [Some("fsr"), None, Some("2x"), Some("0"), Some("off")]),
             ("fg_backend = \"dlss_ngx\"\nfg_multiplier = \"off\"\nlatency_mode = \"off\"", caps, [None, None, Some("off"), Some("0"), Some("off")]),
         ] {
             let doc = LmbDoc::parse(&format!("[graphics]\n{text}\n"));
@@ -786,7 +788,7 @@ mod tests {
         }
 
         let xess = pipeline_intent(&doc, &pairs(&[("LARP_XESS_FG", "3")]));
-        assert_eq!((xess.fg_backend.as_str(), xess.fg_multiplier.as_str()), ("xess", "3x"));
+        assert_eq!((xess.fg_backend.as_str(), xess.fg_multiplier.as_str()), ("auto", "3x"));
         let digits = pipeline_intent(&doc, &pairs(&[("LARP_FRAME_GENERATION", "3"), ("LARP_UPSCALER", "0")]));
         assert_eq!((digits.fg_multiplier.as_str(), digits.upscaler.as_str()), ("3x", "off"));
         let reflex = pipeline_intent(&doc, &pairs(&[("LARP_REFLEX", "boost")]));

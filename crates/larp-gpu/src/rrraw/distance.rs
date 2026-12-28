@@ -15,7 +15,7 @@ const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 
 fn pass() -> Result<&'static ComputePass, &'static str> {
-    cached_pass(&PASS, ROOT, "", SOURCE)
+    cached_pass(&PASS, ROOT, if crate::perf_flags::rr_raw_rough_near() { ROUGH_NEAR } else { "" }, SOURCE)
 }
 
 pub(crate) fn prepare() -> Result<(), &'static str> {
@@ -136,6 +136,10 @@ fn bindings<'a>(
     }
     Ok((reads, writes, words))
 }
+
+/// `LARP_RR_RAW_ROUGH_NEAR`: from the first of these roughnesses on the distance shrinks, at the second it is next to
+/// none. (Beer 0.15.5's, GPL-3.0-or-later.)
+const ROUGH_NEAR: &str = "#define RR_NEAR_FROM 0.3\n#define RR_NEAR_TO 0.5\n";
 
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0) {
@@ -375,6 +379,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
             }
         }
     }
+#ifdef RR_NEAR_FROM
+    // A rough surface mirrors nothing that could be followed: its rays go everywhere, and each frame one of another
+    // length would tell the denoiser to look for the pixel's past elsewhere. What it shows moves with it.
+    float rough = normals_in[id.xy].w;
+    float away = finite(rough) ? smoothstep(RR_NEAR_FROM, RR_NEAR_TO, rough) : 0.0;
+    if (away > 0.0 && hit_distance > 0.0) {
+        hit_distance = max(min(hit_distance, 1000.0) * (1.0 - away) * (1.0 - away), 0.01);
+    }
+#endif
     hit_out[id.xy] = hit_distance;
 }
 "#;
@@ -436,6 +449,35 @@ mod tests {
             [0x7bff, 0x4000, 0x4a00, 0x4a00, 0, 0x7bff, 0x7bff]
         );
         assert_eq!(falsified.u16_words()[2], 0x4000);
+    }
+
+    /// Ten metres to the reflected thing on a smooth, a half rough and a rough surface, and the sky on a rough one.
+    #[test]
+    fn a_rough_surface_is_told_to_carry_its_reflection() {
+        let mut f = Fixture::new();
+        let passes = ["", ROUGH_NEAR].map(|helpers| f.pass(ROOT, helpers, SOURCE));
+        let render = [5, 1];
+        let up = |roughness: u16| [0, 0, 0x3c00, roughness];
+        let fixture = DistanceFixture::new(
+            &mut f,
+            render,
+            render,
+            &[0x4900, 0x4900, 0x4900, 0xbc00, 0],
+            &[0x80000000, 0x80000000, 0x80000000, 0x80000000, u32::MAX],
+            // roughness 0.1, 0.4, 0.8, 0.8, and nothing traced
+            &[up(0x2e66), up(0x3666), up(0x3a66), up(0x3a66), up(0x3a66)],
+        );
+        fixture.mark(&f, None);
+        let read = passes.each_ref().map(|pass| {
+            fixture.dispatch(&mut f, pass, [0.0; 2]);
+            f.read(&fixture.output, 2, GUIDES_READ)
+        });
+        f.run();
+        let [before, after] = read.each_ref().map(|r| r.u16_words());
+        assert_eq!(before, [0x4900, 0x4900, 0x4900, 0x7bff, 0]);
+        assert_eq!([after[0], after[4]], [0x4900, 0], "a smooth surface and one without a ray stay");
+        assert!(after[1] > 0x3c00 && after[1] < 0x4500, "half rough: between one and five metres, {:x}", after[1]);
+        assert_eq!([after[2], after[3]], [0x211e; 2], "rough: a centimetre, as the card rounds it");
     }
 
     #[test]

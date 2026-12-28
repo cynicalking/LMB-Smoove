@@ -442,6 +442,7 @@ pub fn run(
     drop(original);
     larp_gpu::gut_uma::arm();
     larp_loader::report_crashes();
+    larp_loader::script_guard_unless_off(&hash, image.base());
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
@@ -458,6 +459,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::csm_tuning(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -465,7 +467,11 @@ pub fn run(
     // More parallel-for batch contexts (prevents `int3` at title+0x8F67E7, LARP_JOBPOOL_SCALE=4)
     // and vehicle pool free-list cycle/OOB guards (prevents 30 s watchdog freeze, LARP_VEH_FREELIST_GUARD).
     crate::jobpool::install(&hash, image.base());
+    crate::model_check::install(&hash, image.base());
+    // Before `poolfix`, which makes room for it.
+    crate::material_store::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
+    crate::poolend::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -485,13 +491,17 @@ pub fn run(
         crate::tupdate_trace::install_push_observers(image.base(), image_size);
         larp_hle::on_frame_present(|interval, draws| {
             crate::tupdate_trace::frame(interval, draws);
+            crate::model_check::frame();
             larp_hle::settings::inbox::poll_present();
+            larp_hle::settings::panel::poll_present();
             larp_gpu::qa_remote::set_inbox_seq(larp_hle::settings::inbox::last_inbox_seq());
         });
     } else {
         larp_hle::on_frame_present(|interval, draws| {
             larp_loader::rea_profiler_frame(interval, draws);
+            crate::model_check::frame();
             larp_hle::settings::inbox::poll_present();
+            larp_hle::settings::panel::poll_present();
             larp_gpu::qa_remote::set_inbox_seq(larp_hle::settings::inbox::last_inbox_seq());
         });
     }
@@ -524,14 +534,28 @@ pub fn run(
         crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
     }
     crate::hooks::ultra_plus_structures(&hash, image.base());
-    larp_hle::settings::set_tree_quality_hook(unsafe { tree_quality::install(&hash, &image)? });
+    let trees_held = unsafe { tree_quality::install(&hash, &image)? };
+    larp_hle::settings::set_tree_quality_hook(trees_held);
+    crate::tree_reach::install(&hash, image.base(), trees_held);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    crate::hooks::real_houses(&hash, image.base());
     crate::hooks::rt_ultra(&hash, image.base())?;
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::cull_area(&hash, image.base());
+    crate::light_room::install(&hash, image.base());
+    crate::light_shadows::install(&hash, image.base());
+    crate::sound_sphere::install(&hash, image.base());
+    crate::rt_reach::install(&hash, image.base());
+    crate::texture_reach::install(&hash, image.base());
+    crate::texture_places::install(&hash, image.base());
+    crate::texture_ask::install(&hash, image.base());
+    crate::texture_hold::install(&hash, image.base());
+    crate::water_glass::install(&hash, image.base());
+    crate::hooks::phone_exposure(&hash, image.base());
     crate::hooks::dyn_compaction(&hash, image.base());
     crate::hooks::tlas_audit(&hash, image.base());
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
@@ -569,6 +593,9 @@ pub fn run(
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // The speed of an object that had no place the frame before (LARP_FIRST_SPEED=0 leaves the title's).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::first_speed::install(&hash, image.base()) };
     // 16-bit record-set overflow guard (byte-verified retail build only; LARP_RECSET_GUARD=0 disables).
     {
         let size = image_size;

@@ -80,6 +80,28 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
+/// The constant buffers `b<n>` a program binds in the space of the layer's own, by its `PSV0`: the size of
+/// the runtime info and the info, the count of resources, a record's size, and the records (type 2 a
+/// constant buffer, space, first and last register).
+pub fn own_cbvs(dxil: &[u8]) -> Vec<u32> {
+    let read = || {
+        let container = crate::Container::parse(dxil).ok()?;
+        let psv = container.part(FourCC::PSV0)?.data;
+        let word = |at: usize| Some(u32::from_le_bytes(psv.get(at..at + 4)?.try_into().ok()?));
+        let info = word(0)? as usize;
+        let count = word(4 + info)? as usize;
+        let stride = if count == 0 { 0 } else { word(8 + info)? as usize };
+        let mut found = Vec::new();
+        for at in (0..count).map(|i| 12 + info + i * stride) {
+            if word(at)? == 2 && word(at + 4)? == super::shader::LAYER_CONSTANTS_SPACE {
+                found.push(word(at + 8)?);
+            }
+        }
+        Some(found)
+    };
+    read().unwrap_or_default()
+}
+
 fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
@@ -207,6 +229,20 @@ impl Host {
             });
         }
         for &(s, vis) in stages {
+            // The layer's own constants (the vignette's switch, the RenoDX mod's settings).
+            for register in own_cbvs(&s.dxil) {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: register,
+                            RegisterSpace: super::shader::LAYER_CONSTANTS_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
             for &(slot, _) in &s.flat_tables {
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,

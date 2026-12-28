@@ -1,5 +1,6 @@
 use super::*;
-pub(super) const SPEC: OutputSpec = OutputSpec::new(1280, 800, 1);
+pub(super) const SPEC: OutputSpec =
+    OutputSpec::new(paint::CANVAS_W as u32, paint::CANVAS_H as u32, 1);
 pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Result<AppState> {
     fs::create_dir_all(root.join("fake-steam/userdata/42/config"))?;
     fs::create_dir_all(root.join("bin"))?;
@@ -98,8 +99,8 @@ pub(super) fn wait(a: &mut AppState) -> Result<Action> {
     a.poll()
 }
 fn smoke(source: &Path, out: &Path) -> Result<String> {
-    let spec = if std::env::var("LARP_SMOKE_SIZE").as_deref() == Ok("1024x680") {
-        OutputSpec::new(1024, 680, 1)
+    let spec = if std::env::var("LARP_SMOKE_SIZE").as_deref() == Ok("small") {
+        OutputSpec::new(1120, 680, 1)
     } else {
         SPEC
     };
@@ -111,7 +112,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     let dropin = source.join("bin/version.json").is_file();
     let mut a = fixture(root, dropin.then_some(source), art)?;
     if std::env::var_os("LARP_SMOKE_ART").is_some() {
-        ensure!(a.art.join("launcher_hero.png").is_file() && a.art.join("logo.png").is_file());
+        ensure!(a.art.join("launcher_hero.png").is_file());
     }
     #[cfg(windows)]
     let mut surface = crate::window::Surface::new(true)?;
@@ -140,12 +141,12 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.goto(Page::Setup(1));
     draw(&mut a, "01_firerun")?;
     if std::env::var_os("LARP_SMOKE_ART").is_some() {
-        ensure!(a.custom_art && a.logo_art, "Art decoding failed")
+        ensure!(a.custom_art, "Art decoding failed")
     }
     a.input(Input::Pad(4096))?;
     ensure!(a.page == Page::Setup(2));
     draw(&mut a, "")?;
-    click(&mut a, PRESET + 3)?;
+    click(&mut a, PRESET + 4)?;
     draw(&mut a, "")?;
     click(&mut a, NEXT)?;
     a.first_steam = true;
@@ -155,8 +156,9 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     ensure!(a.page == Page::Home && a.cfg.meta.setup_done);
     draw(&mut a, "02_home")?;
     ensure!(a.input(Input::Key(13))? == Action::Play);
-    click(&mut a, PRESET + 4)?;
-    ensure!(store::load_lmb(root)?.graphics.frame_generation == "2x");
+    click(&mut a, PRESET + 5)?;
+    ensure!(a.active_preset() == "high_end_pc");
+    ensure!(store::load_lmb(root)?.graphics.frame_generation == "4x");
     draw(&mut a, "")?;
     click(&mut a, PRESET)?;
     ensure!(a.active_preset() == "ps5_pro");
@@ -185,14 +187,27 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, button)?;
     ensure!(store::load_lmb(root)?.graphics.frame_generation == "off" && a.undo.is_some());
     draw(&mut a, "")?;
-    click(&mut a, NAV + 5)?;
-    a.focus = RAW_TOGGLE;
-    a.reveal = true;
-    draw(&mut a, "")?;
-    click(&mut a, RAW_TOGGLE)?;
-    draw(&mut a, "05_graphics_advanced")?;
-    click(&mut a, NAV + 2)?;
-    draw(&mut a, "06_display_hdr")?;
+    // Every page of settings, with the pointer on one of its rows.
+    for (page, name, key) in [
+        (Page::Shadows, "05_shadows", "rt_directional_shadows"),
+        (Page::Lighting, "05_light", "gi_history"),
+        (Page::World, "05_world", "tree_reach"),
+        (Page::Effects, "05_effects", "deepsurface_quality"),
+        (Page::Experimental, "05_engine", "manual_mip_bias"),
+        (Page::Controls, "05_controls", "ds_triggers"),
+        (Page::Overlay, "05_overlay", "perf_overlay"),
+        (Page::PreLaunch, "05_game", "sound_sphere"),
+        (Page::Display, "06_display_hdr", "renodx_ui_nits"),
+    ] {
+        let tab = TABS.iter().position(|(_, _, p)| *p == page).context("Page missing")?;
+        click(&mut a, NAV + tab as u32)?;
+        ensure!(a.page == page);
+        a.until = 0.;
+        a.mode = InputMode::Keyboard;
+        a.focus = ROW + rows::index(key) as u32;
+        a.reveal = true;
+        draw(&mut a, name)?;
+    }
     let rate = rows::index("frame_rate");
     a.typing = Some((rate, "165".into()));
     a.focus = ROW + rate as u32;
@@ -202,15 +217,13 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.flush()?;
     ensure!(store::load_lmb(root)?.display.frame_rate == 165);
     draw(&mut a, "")?;
-    click(&mut a, NAV + 3)?;
-    draw(&mut a, "")?;
     // Seed mock mod inventory and exercise Page::Mods (toggle + Clean Launch)
     fs::create_dir_all(root.join("bin/scripts"))?;
     fs::create_dir_all(root.join("bin/plugins"))?;
     fs::create_dir_all(root.join("bin/mods/stream"))?;
     fs::write(root.join("bin/scripts/sprint.luau"), b"print('sprint')\n")?;
     fs::write(root.join("bin/mods/stream/car.ztd"), b"RAGE9STREAM")?;
-    click(&mut a, NAV + 7)?;
+    click(&mut a, NAV + 11)?;
     ensure!(a.page == Page::Mods);
     a.until = 0.;
     draw(&mut a, "07_mods")?;
@@ -222,7 +235,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, MOD_ITEM_BASE + 1)?;
     ensure!(root.join("bin/scripts/disabled/sprint.luau").is_file());
     draw(&mut a, "")?;
-    click(&mut a, NAV + 8)?;
+    click(&mut a, NAV + 12)?;
     ensure!(a.page == Page::Tools);
     a.until = 0.;
     draw(&mut a, "08_tools")?;
@@ -291,10 +304,9 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     #[cfg(not(windows))]
     let renderer = "soft";
     let result = format!(
-        "PASS renderer={renderer} release={} verified_dropin={dropin} art={} logo={} frames={} presets=high-end,ps5-pro warp=fixed custom_cap=165 VDF={} slots=5 ZIP={} entries={} crash=0x887A0005 renderer_contracts=ok",
+        "PASS renderer={renderer} release={} verified_dropin={dropin} art={} frames={} presets=high-end,ps5-pro warp=fixed custom_cap=165 VDF={} slots=5 ZIP={} entries={} crash=0x887A0005 renderer_contracts=ok",
         a.version,
         a.custom_art,
-        a.logo_art,
         a.seq,
         bytes.len(),
         zip.metadata()?.len(),
@@ -426,7 +438,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
         out.join("achievements.png").is_file(),
         "Missing achievements.png"
     );
-    ensure!(fs::read_dir(&out)?.count() == 13);
+    ensure!(fs::read_dir(&out)?.count() == 20);
     Ok(())
 }
 #[test]
@@ -447,7 +459,7 @@ fn mods_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
     fs::write(root.join("bin/scripts/nofilter.luau"), b"print('ok')\n")?;
     fs::write(root.join("bin/mods/stream/custom.ztd"), b"STREAM")?;
     a.goto(Page::Mods);
-    for (w, h) in [(1280, 800), (1024, 680)] {
+    for (w, h) in [(1492, 800), (1120, 680)] {
         let spec = OutputSpec::new(w, h, 1);
         a.paint(spec)?;
         a.soft_publish();
@@ -493,7 +505,7 @@ fn mods_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
         fix: Some(mods::ConflictFix::DisableViseMnk),
         related_mod_id: None,
     });
-    for (w, h) in [(1280, 800), (1024, 680)] {
+    for (w, h) in [(1492, 800), (1120, 680)] {
         let spec = OutputSpec::new(w, h, 1);
         a.paint(spec)?;
         a.soft_publish();
@@ -595,7 +607,7 @@ fn achievements_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
     // Verify Home Trophy pill & Tools Achievements button at both 1280x800 and 1024x680
     for page in [Page::Home, Page::Tools] {
         a.goto(page);
-        for (w, h) in [(1280, 800), (1024, 680)] {
+        for (w, h) in [(1492, 800), (1120, 680)] {
             verify_hits(&mut a, w, h, None)?;
         }
     }
@@ -603,7 +615,7 @@ fn achievements_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
     // Verify Page::Achievements at 1280x800 & 1024x680 (and render achievements.png)
     let png_dir = tempfile::tempdir()?;
     a.goto(Page::Achievements);
-    for (w, h) in [(1280, 800), (1024, 680)] {
+    for (w, h) in [(1492, 800), (1120, 680)] {
         let out_png = png_dir.path().join(format!("{w}x{h}_achievements.png"));
         verify_hits(&mut a, w, h, Some(&out_png))?;
         ensure!(out_png.is_file() && fs::metadata(&out_png)?.len() > 1024);
@@ -613,13 +625,66 @@ fn achievements_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
     a.scroll = 265.;
     a.cfg.achievements.hide_secrets = false;
     a.ach_reset_arm = Some(Instant::now() + Duration::from_secs(5));
-    for (w, h) in [(1280, 800), (1024, 680)] {
+    for (w, h) in [(1492, 800), (1120, 680)] {
         verify_hits(&mut a, w, h, None)?;
     }
     a.ach_filter = AchievementFilter::Unlocked;
     a.scroll = 0.;
-    for (w, h) in [(1280, 800), (1024, 680)] {
+    for (w, h) in [(1492, 800), (1120, 680)] {
         verify_hits(&mut a, w, h, None)?;
+    }
+    Ok(())
+}
+
+/// Pictures of the launcher with a real installation's files: `LMB_PICTURES_ROOT` a copy of one, `LMB_PICTURES_OUT` a
+/// folder. `LMB_PICTURES_PRESET` puts that preset in first and saves it to the copy.
+#[test]
+#[ignore = "wants a copy of an installation (LMB_PICTURES_ROOT) and a folder (LMB_PICTURES_OUT)"]
+fn pictures_of_an_installation() -> Result<()> {
+    let root = PathBuf::from(std::env::var("LMB_PICTURES_ROOT")?);
+    let out = PathBuf::from(std::env::var("LMB_PICTURES_OUT")?);
+    fs::create_dir_all(&out)?;
+    let mut a = AppState::open(&root, root.join("art"), false)?;
+    if let Ok(name) = std::env::var("LMB_PICTURES_PRESET") {
+        let i = a.presets.iter().position(|p| p.name == name).context("No such preset")?;
+        a.preset(i)?;
+        a.flush()?;
+        ensure!(a.active_preset() == name, "{} is in use", a.active_preset());
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while a.health.is_none() && std::time::Instant::now() < until {
+        a.poll()?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut picture = |a: &mut AppState, name: &str| -> Result<()> {
+        a.until = 0.;
+        for _ in 0..2 {
+            a.paint(OutputSpec::new(1492, 800, 1))?;
+            a.soft_publish();
+        }
+        larp_ui::soft::write_png(&a.software(), &out.join(format!("{name}.png")))?;
+        Ok(())
+    };
+    a.os_reduce = true;
+    a.goto(Page::Home);
+    picture(&mut a, "home")?;
+    a.goto(Page::Graphics);
+    a.mode = InputMode::Keyboard;
+    a.focus = ROW + rows::index("fg_backend") as u32;
+    a.reveal = true;
+    picture(&mut a, "frames")?;
+    for (page, name, key) in [
+        (Page::Shadows, "shadows", "light_shadows_reach"),
+        (Page::Lighting, "light", "gi_history"),
+        (Page::World, "world", "tree_detail"),
+        (Page::Display, "hdr", "renodx_ui_nits"),
+        (Page::Display, "grain", "renodx_film_grain"),
+        (Page::PreLaunch, "game", "reshade"),
+    ] {
+        a.goto(page);
+        a.focus = ROW + rows::index(key) as u32;
+        a.reveal = true;
+        picture(&mut a, name)?;
     }
     Ok(())
 }

@@ -1501,7 +1501,8 @@ fn sleep_enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        let on = crate::reflexwait::driver_sleeps()
+            .unwrap_or_else(|| parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref()));
         if !on {
             tracing::info!(
                 "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
@@ -1547,6 +1548,7 @@ fn begin_tick(api: Option<&Api>) {
     let frame = number();
     let slept_us = sleep_before_tick(api, frame).inspect(|&us| slept(us)).unwrap_or(0);
     LAST_TICK_SLEEP_US.store(slept_us, Relaxed);
+    crate::reflexwait::waited(slept_us);
     record_sleep_sample(slept_us);
     larp_core::phase::tick_begin(slept_us);
     TICK_TID.store(current_tid(), Relaxed);
@@ -1556,6 +1558,7 @@ fn begin_tick(api: Option<&Api>) {
         mark(api, frame, Kind::PcLatencyPing);
     }
     mark(api, frame, Kind::SimulationStart);
+    crate::reflexwait::simulated(frame);
 }
 
 fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
@@ -1569,6 +1572,18 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
         SLEEP_BYPASSED_COUNT.fetch_add(1, Relaxed);
         arm_after_sleep(paced, None);
         return None;
+    }
+    if api.streamline
+        && !paced
+        && let Some(crate::reflexwait::Plan::Ours(wait)) = crate::reflexwait::before_tick(remark)
+    {
+        arm_after_sleep(paced, None);
+        if wait.is_zero() {
+            return None;
+        }
+        let before = Instant::now();
+        crate::frame::sleep_precise(wait);
+        return Some(before.elapsed().as_micros() as u64);
     }
     let sleeps = if paced { DRIVER_SLEEPS.load(Relaxed) && !floor_took_over() } else { sleep_enabled() };
     let Some(backend) = sleeps.then(call_backend).flatten() else {
@@ -1597,6 +1612,15 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
     note_sleep(refused);
     arm_after_sleep(paced, (!refused).then_some((backend, epoch)));
     Some(before.elapsed().as_micros() as u64)
+}
+
+/// Gives Streamline the setting it has again, after a change of `crate::slfg::use_markers`.
+fn remark() {
+    let accepted = DRIVER.lock().unwrap_or_else(PoisonError::into_inner).accepted;
+    if let Some(s) = accepted.filter(|s| s.backend == BACKEND_STREAMLINE && s.on()) {
+        let status = crate::slfg::reflex_set(streamline_mode(true, s.mode == Mode::Boost as u8), s.interval_us);
+        note_refused("slReflexSetOptions", status, &SLEEP_MODE_STATUS_SAID);
+    }
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -1674,6 +1698,7 @@ pub(crate) fn submit_begin() {
         frame.0
     };
     mark(api, frame, Kind::SubmitStart);
+    crate::reflexwait::submitted(frame);
 }
 
 /// The title presents: the frame its submission ends and its present
@@ -2173,6 +2198,7 @@ pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {
         return;
     }
+    crate::reflexwait::line();
     let refused = REFUSED.swap(0, Relaxed);
     if sleeps != 0 {
         tracing::info!(

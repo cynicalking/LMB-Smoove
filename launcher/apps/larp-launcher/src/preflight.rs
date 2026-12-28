@@ -57,8 +57,8 @@ pub fn recommended_profile_for_vram(vram_mib: Option<usize>) -> &'static str {
         Some(v) if v > 0 && v <= 6656 => "low-end",
         Some(v) if v > 0 && v <= 8704 => "series-s",
         Some(v) if v > 0 && v <= 12800 => "series-x",
-        Some(v) if v > 0 && v <= 18432 => "ps5-pro",
-        Some(v) if v > 18432 => "high-end",
+        Some(v) if v > 0 && v <= 22528 => "ps5-pro",
+        Some(v) if v > 22528 => "high-end",
         _ => "series-x",
     }
 }

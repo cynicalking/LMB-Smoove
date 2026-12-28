@@ -307,10 +307,22 @@ fn checked(site: Site) -> Site {
     Site { place: Place::Check, ..site }
 }
 
+/// [`BEER_SITES`] as a boot that is raw on every frame places them: a filter of the title that rough surfaces keep (over
+/// neighbours, over earlier frames) is only checked, its code stays. (Beer 0.15.5's, GPL-3.0-or-later.)
+fn always_sites([neighbours, history]: [bool; 2]) -> [Site; 7] {
+    BEER_SITES.map(|s| match s.beer_site {
+        2 if neighbours => checked(s),
+        3 if history => checked(s),
+        _ => s,
+    })
+}
+
 pub(crate) fn plan(mode: TitleMode) -> Vec<Site> {
     match mode {
         TitleMode::Off => Vec::new(),
-        TitleMode::Beer => [ROUTE_SITES.as_slice(), BEER_SITES.as_slice()].concat(),
+        TitleMode::Beer => {
+            [ROUTE_SITES.as_slice(), always_sites(larp_gpu::rrraw::keeps_title_filters()).as_slice()].concat()
+        }
         TitleMode::Hooks | TitleMode::Full => {
             let [s1, s2, s3, s4, s5, s6, s7] = BEER_SITES;
             let hooked = [
@@ -1256,7 +1268,12 @@ mod tests {
             assert_eq!(usize::from(s.beer_site), i + 1, "{}", s.name);
         }
         let beer: Vec<Site> = plan(TitleMode::Beer).into_iter().filter(|s| s.beer_site > 0).collect();
-        assert_eq!(beer, BEER_SITES.to_vec());
+        assert_eq!(beer, always_sites(larp_gpu::rrraw::keeps_title_filters()).to_vec());
+        assert_eq!(always_sites([false; 2]), BEER_SITES);
+        // Rough surfaces keep the title's two filters: their code is checked and stays, the rest is written as before.
+        for (s, was) in always_sites([true; 2]).iter().zip(&BEER_SITES) {
+            assert_eq!(*s, if matches!(was.beer_site, 2 | 3) { checked(*was) } else { *was }, "{}", was.name);
+        }
     }
 
     #[test]

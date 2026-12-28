@@ -553,7 +553,7 @@ impl OverlayShell {
     pub fn rows(&self) -> Rows {
         match self.found {
             Some(rows) => rows,
-            None => Rows::for_view(self.tab, self.view_mode == ViewMode::Advanced, self.settings.is_on(SettingId::RawTweaks)),
+            None => Rows::for_view(self.tab, self.view_mode == ViewMode::Advanced, true),
         }
     }
 
@@ -756,6 +756,17 @@ impl OverlayShell {
         }
     }
 
+    /// Takes the values the host holds now, after another menu changed them.
+    pub fn take_held(&mut self, held: Settings, t: f64) {
+        for id in SettingId::ALL {
+            if self.effective(id) != When::Start && held.known(id) != self.settings.known(id) {
+                self.restart.adopt(id, &held);
+            }
+        }
+        self.settings = held;
+        self.sync_hud(t);
+    }
+
     fn sync_host(&mut self, t: f64, host: &dyn OverlayHost) {
         self.effective[SettingId::FrameGen.index()] = host.timing(SettingId::FrameGen);
         self.lock_reasons = SettingId::ALL.map(|id| host.lock_reason(id));
@@ -781,13 +792,7 @@ impl OverlayShell {
         let Some(held) = host.snapshot() else {
             return;
         };
-        for id in SettingId::ALL {
-            if self.effective(id) != When::Start && held.known(id) != self.settings.known(id) {
-                self.restart.adopt(id, &held);
-            }
-        }
-        self.settings = held;
-        self.sync_hud(t);
+        self.take_held(held, t);
     }
 
     fn is_locked(&self, id: SettingId) -> bool {
@@ -870,7 +875,7 @@ impl OverlayShell {
     }
 
     fn search(&self) -> Option<Rows> {
-        (!self.query.as_str().is_empty()).then(|| Rows::search(self.query.as_str(), self.settings.is_on(SettingId::RawTweaks)))
+        (!self.query.as_str().is_empty()).then(|| Rows::search(self.query.as_str(), true))
     }
 
     fn type_query(&mut self, c: u8, t: f64) {
@@ -1935,19 +1940,15 @@ mod tests {
     }
 
     #[test]
-    fn raw_engine_rows_list_only_while_raw_engine_tweaks_is_on() {
+    fn raw_engine_rows_are_listed_without_a_switch_and_the_unread_ones_not_at_all() {
         let mut r = Rig::quiet();
         r.open_settled();
         r.key(Key::M);
-        r.focus(SettingId::RawTweaks);
-        assert!(!r.shell.rows().as_slice().iter().any(|id| id.is_raw()));
-        r.key(Key::Enter);
-        assert!(r.shell.settings().is_on(SettingId::RawTweaks));
-        assert_eq!(r.host.applied.last(), Some(&(SettingId::RawTweaks, value::ON, When::Now)));
+        r.focus(SettingId::RawMirrorQuality);
         let raw = r.shell.rows().as_slice().iter().filter(|id| id.is_raw()).count();
-        assert_eq!(raw, larp_settings_core::registry::RAW_BLOCK_REGISTRY.len());
-        r.key(Key::Enter);
-        assert!(!r.shell.rows().as_slice().iter().any(|id| id.is_raw()));
+        // Thirteen of the fifteen fields nothing reads are raw ones.
+        assert_eq!(raw, larp_settings_core::registry::RAW_BLOCK_REGISTRY.len() - 13);
+        assert!(!r.shell.rows().as_slice().contains(&SettingId::RawGrassLod));
     }
 
     #[test]
@@ -1961,10 +1962,10 @@ mod tests {
         assert!(r.shell.view().searching);
         assert_eq!(r.shell.view_mode(), mode, "typing never toggles the view");
         let rows = r.shell.rows();
-        for id in [SettingId::WaterQuality, SettingId::WaterDisturberOrder] {
+        for id in [SettingId::RawWaterSimulationQuality, SettingId::WaterDisturberOrder] {
             assert!(rows.as_slice().contains(&id), "{id:?} in {:?}", rows.as_slice());
         }
-        assert!(!rows.as_slice().iter().any(|id| id.is_raw()), "raw rows wait for Raw Engine Tweaks");
+        assert!(!rows.as_slice().contains(&SettingId::WaterQuality), "nothing in the title reads it");
         r.key(Key::Other(BACKSPACE));
         assert_eq!(r.shell.view().query.as_str(), "wate");
         r.key(Key::Enter);
@@ -2019,8 +2020,8 @@ mod tests {
     }
 
     #[test]
-    fn search_reaches_raw_engine_fields_once_raw_engine_tweaks_is_on() {
-        let mut r = Rig::new(Rig::quiet_boot().with(SettingId::RawTweaks, value::ON));
+    fn search_reaches_raw_engine_fields() {
+        let mut r = Rig::quiet();
         r.open_settled();
         r.key(Key::Other(0xBF));
         typed(&mut r, "mirror");
@@ -2034,14 +2035,14 @@ mod tests {
         r.open_settled();
         r.focus(SettingId::GraphicsPreset);
         let mut seen = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..9 {
             r.key(Key::Right);
             seen.push(r.shell.settings().get(SettingId::GraphicsPreset));
         }
-        assert_eq!(seen, [1, 2, 3, 4, 5, 6, 8, 0]);
+        assert_eq!(seen, [1, 2, 3, 4, 5, 6, 7, 9, 0]);
         assert_eq!(r.shell.view().saved_presets[2].map(|name| name.as_str().to_owned()).as_deref(), Some("Theirs"));
         r.key(Key::Left);
-        assert_eq!(r.shell.settings().get(SettingId::GraphicsPreset), 8);
+        assert_eq!(r.shell.settings().get(SettingId::GraphicsPreset), 9);
     }
 
     #[test]
@@ -2211,6 +2212,26 @@ mod tests {
         r.key(Key::F10);
         r.send(InputKind::FocusLost);
         assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+    }
+
+    #[test]
+    fn graphics_tab_stays_visible_in_top_bar_during_native_pause() {
+        let mut r = Rig::quiet();
+        r.shell.set_pause_state(GamePauseState::NativePauseMenu, r.t);
+        r.key(Key::F10);
+        r.advance(0.5);
+        assert!(r.shell.view().native_pause);
+        assert_eq!(r.shell.tab(), Tab::Graphics);
+        assert!(r.build() > 0);
+        let hits = r.packet.hits();
+        assert!(
+            hits.iter().any(|h| h.node == node::TAB_BASE + Tab::Graphics.index() as u32),
+            "Graphics tab must remain in the top bar while native_pause is active"
+        );
+        assert!(
+            hits.iter().any(|h| h.node == node::TAB_BASE + Tab::DisplayHdr.index() as u32),
+            "Display tab must remain in the top bar while native_pause is active"
+        );
     }
 
     #[test]

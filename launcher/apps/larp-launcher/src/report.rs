@@ -32,23 +32,13 @@ fn code(s: &str) -> Option<u32> {
     }
 }
 
-pub fn issue_url(build: &str, crash: u32) -> Result<String> {
-    ensure!(
-        !build.is_empty()
-            && build.len() <= 48
-            && build
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-    );
-    let title = format!("Launch problem {build}");
-    let body = format!("Build {build}\nExit 0x{crash:08X}\n{}", decode(crash));
-    let s = format!(
-        "https://github.com/larp-more-better/larp-more-better/issues/new?title={}&body={}",
-        utf8_percent_encode(&title, NON_ALPHANUMERIC),
-        utf8_percent_encode(&body, NON_ALPHANUMERIC)
-    );
-    ensure!(s.len() <= 1800);
-    Ok(s)
+/// Whether a build's name may stand in a report.
+pub fn build_name(build: &str) -> bool {
+    !build.is_empty()
+        && build.len() <= 48
+        && build
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
 }
 
 const GENERIC_USERNAMES: &[&str] = &[
@@ -1010,7 +1000,7 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
     clean(&session)?;
     if session.try_exists()? {
         let v: Value = parse(&read(&session, 65536)?)?;
-        if let Some(b) = v["build"].as_str().filter(|v| issue_url(v, 1).is_ok()) {
+        if let Some(b) = v["build"].as_str().filter(|v| build_name(v)) {
             release["release"] = b.into();
         }
         if let Some(h) = v["sha256"].as_str().filter(|h| larp_settings::hash(h)) {
@@ -1023,12 +1013,12 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
         entries.insert("logs/session.json".into(), canonical(&scrubbed_session)?);
     }
     if release.get("release").is_none() {
-        if !plan.version.is_empty() && issue_url(plan.version, 1).is_ok() {
+        if !plan.version.is_empty() && build_name(plan.version) {
             release["release"] = plan.version.into();
         } else if let Ok(vp) = inside(root, Path::new("bin/version.json"))
             && vp.try_exists().unwrap_or(false)
             && let Ok(v) = parse::<Value>(&read(&vp, 65536)?)
-            && let Some(b) = v["version"].as_str().filter(|v| issue_url(v, 1).is_ok())
+            && let Some(b) = v["version"].as_str().filter(|v| build_name(v))
         {
             release["release"] = b.into();
         }
@@ -1277,11 +1267,11 @@ mod tests {
         assert!(decode(0x887a0006).contains("hung"));
         assert!(decode(code("-1073741819").unwrap()).contains("Access violation"));
         assert!(decode(1).starts_with("Generic"));
-        assert!(issue_url("v0.6.0", 1).unwrap().len() <= 1800);
-        assert!(issue_url("v0.7.0-experimental", 1).is_ok());
-        assert!(issue_url("v0.7.1_rc1", 1).is_ok());
-        assert!(issue_url("", 1).is_err());
-        assert!(issue_url("user@host", 1).is_err());
+        assert!(build_name("v0.6.0"));
+        assert!(build_name("v0.7.0-experimental"));
+        assert!(build_name("v0.7.1_rc1"));
+        assert!(!build_name(""));
+        assert!(!build_name("user@host"));
     }
 
     #[test]
