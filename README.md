@@ -1,6 +1,7 @@
 # LMB Smoove
 
-An unofficial build of [larp-more-better (LMB)](https://github.com/larp-more-better/larp-more-better) 0.8.1, the layer that runs Xbox Series (GDK) titles on a Windows PC. It fixes flicker, blinking lamps and blurry textures, sharpens ray-traced shadows, and comes with a launcher that explains every setting.
+An unofficial build of [larp-more-better (LMB)](https://github.com/larp-more-better/larp-more-better) 0.8.1 
+It fixes flicker, blinking lamps and blurry textures, sharpens ray-traced shadows, and comes with a launcher that explains every setting.
 
 ![The LMB Smoove launcher](docs/launcher.png)
 
