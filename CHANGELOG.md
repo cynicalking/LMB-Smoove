@@ -1,6 +1,15 @@
 # Changelog
 
-LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.1, 28 December 2026.
+LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.2, 29 December 2026.
+
+## New in 1.0.2
+
+- Glass faces of towers no longer turn light for single moments.
+- Lit windows and rooms of far flats no longer all come on for a few frames at night.
+- Roads in reflections on glass are no longer covered by white sheets. Lines, arrows and crossings stay readable. This costs about 0.6 ms a frame at 4K on an RTX 5090; `LARP_DECAL_BLEND = "0"` under `[overrides]` in `lmb.toml` switches it off.
+- Glass and water keep their data for Ray Reconstruction in every frame. It was lost in many frames before, at some places in most of them.
+
+All of it was compared on film, frame by frame, with and without each change, at a few places only. Hardly any of it has been judged in ordinary play yet. `larp-launcher.exe` is the same as in 1.0.1.
 
 ## New in 1.0.1
 
@@ -69,6 +78,7 @@ Most of it has been played for one evening only, some of it not at all: see the 
 | 92 | Fixed | Textures are read at the right level where materials blend: fewer specks and less shimmer | Not judged |
 | 94 | Fixed | Houses whose string of lights is part of the same building cast shadows and are in reflections and bounced light; the sun shone through them | Measured; by lamps and a flashlight looked at and right |
 | 95 | New | Sharpening is RCAS, the one RenoDX's mods have, in place of CAS | Measured |
+| 100 | Fixed | The lit windows of far buildings all came on for three frames whenever a far building was wanted before it was loaded | Measured on film |
 | 25 | Better | The same for lights on boats, cars and other moving things. Small floor lights no longer shine through furniture above them | Not judged |
 | 35 | Fixed | A station hall that was black under its own ceiling lamps | Not judged |
 | 36 | Fixed | Squares without a lamp's light where many lamps stand together, such as a petrol station at night. The game gave rays to the first 16 lamps of a tile only | Measured |
@@ -87,6 +97,9 @@ Most of it has been played for one evening only, some of it not at all: see the 
 | 54 | Fixed | 24 light and ray passes asked for more than Direct3D runs at once, and the rest got lost. They run in parts now | Not judged |
 | 85 | Fixed | Trees and bushes stood in the water as flat, solid plates. Their leaves have gaps there again | Not judged |
 | 86 | Fixed | Whole bushes and trees missing in reflections from some 60 m on, coming and going as one moves. All of them are in now | Not judged |
+| 98 | Fixed | Whole glass faces of towers that turn light for single frames. LMB recorded the lighting in several parts at once; it is one part now (`LARP_LIGHTING_SPLIT=1` brings the parts back) | Measured on film |
+| 96, 99 | Fixed | Glass and water lost their data for Ray Reconstruction in many frames. It is kept in textures of our own now | Measured |
+| 101 | Fixed | White sheets over the road in reflections on glass. Wear and tyre marks counted there as solid and far too light; the rays now stop at paint and only seldom at wear | Measured on film, at one crossing by day and night |
 | 55 | Fixed | Car paint far too bright for single frames | Not judged |
 | 65 | Fixed | Glass that is black when seen from under water | Not judged |
 | 3 | New | A limit for single, far too bright reflection pixels, with a slider in F10 (RR Firefly Clamp) | Not judged |
@@ -194,10 +207,10 @@ Steps 58, 67, 68, 74 and 77 give way by themselves while memory is short.
 - A mirror whose picture flashes, and stutters while one walks.
 - Trails behind people, and construction mesh that boils: step 78 is meant to settle both.
 - White parts of clouds that vanish when the camera turns.
-- Pale pieces of road in reflections, often where tyre marks are.
+- Wear and tyre marks on roads are faint in reflections on glass (step 101).
 - A ladder's sun shadow that is whole only from close by.
 - Undersides of balconies that pulse at night, and a power cable that pulsed for a while.
-- Glass that loses its reflection data in some frames.
+- A single freeze of about 0.4 seconds now and then while driving at night; seen twice, cause unknown.
 - A lamp that shines through a head.
 - People who lose detail close by.
 - The man at the desk in the club's studio, who looks unlit.
@@ -227,6 +240,7 @@ Since step 81 they are in the program: choose the preset **It's Over (High End P
 | 27 December 2026 | 51 to 79 | Fence shadows, reflections, textures, trees, the strip club |
 | 28 December 2026 | 80 to 84 | Shadows for lights from 2.5 m reach, UI brightness, LMB Smoove with its launcher, film grain, updates of its own (1.0.0) |
 | 28 December 2026 | 85 to 95 | Trees and bushes in the water, strip lights on boats and cars, room for plants and objects, textures at the right level, houses with strings of lights, RCAS (1.0.1) |
+| 29 December 2026 | 96 to 101 | Glass towers and rooms that flash, white roads in reflections, data of glass and water (1.0.2) |
 
 Step 10 is documentation only.
 
@@ -238,7 +252,7 @@ Much of this was found or written by others and brought together here. LMB itsel
 |---|---|
 | crsN, Nightlight Fix | 1 |
 | lmb-sun-shadow-fix | 2, 3, 12 |
-| Fidelity and Fidelity on Hustler | 4, 6, 51, 56, 66; the way for 8, 57 and 65; in 81 the settings nothing reads, and the model for the launcher's layout |
+| Fidelity and Fidelity on Hustler | 4, 6, 51, 56, 66; the reflection program that 101 changes; the way for 8, 57 and 65; in 81 the settings nothing reads, and the model for the launcher's layout |
 | Beer 0.15.5 | in 81 some measured costs |
 | PengVIn | 8 |
 | Musa Haji, RenoDX and his LMB build | 14, 26, 27 |

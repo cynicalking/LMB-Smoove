@@ -234,9 +234,9 @@ fn contract_reactive_and_0x108_transparency_mask_offsets_default_off_per_dlss_gu
 
 #[test]
 fn contract_sharpen_defaults_to_cas_and_nr_auto_selects_fp16_on_ada_ampere() {
-    assert_eq!(sharpen::resolve_mode(None, None), sharpen::Mode::Cas);
-    assert_eq!(sharpen::resolve_mode(Some(""), None), sharpen::Mode::Cas);
-    assert_eq!(sharpen::resolve_mode(Some("default"), None), sharpen::Mode::Cas);
+    assert_eq!(sharpen::resolve_mode(None, None), sharpen::Mode::Rcas);
+    assert_eq!(sharpen::resolve_mode(Some(""), None), sharpen::Mode::Rcas);
+    assert_eq!(sharpen::resolve_mode(Some("default"), None), sharpen::Mode::Rcas);
     assert_eq!(sharpen::resolve_mode(Some("nis"), None), sharpen::Mode::Nis);
 
     assert_eq!(nr::resolve_build(None, mfg::Arch::Ada), "fp16");

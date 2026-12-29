@@ -350,6 +350,7 @@ pub fn open() -> Result<(), String> {
                 Some(dir) => {
                     let mut files = read(&dir)?;
                     add_lamp_rays(&dir.join(LAMP_RAYS), &mut files);
+                    decal_blend(&mut files);
                     files
                 }
                 None => HashMap::new(),
@@ -360,6 +361,31 @@ pub fn open() -> Result<(), String> {
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// The reflections' trace that takes decals by their painted strength (`shaders/replace/decal_strength.hlsli`).
+const DECAL_BLEND: &str = "6d7fe7745ab9c6d8";
+
+/// `LARP_DECAL_BLEND=0` takes that program out again: the title's own then runs, for which many of a road's decals are solid.
+fn decal_blend(files: &mut HashMap<(String, &'static str), File>) {
+    let on = !std::env::var("LARP_DECAL_BLEND").is_ok_and(|v| off_value(&v));
+    let there = take_decal_blend(on, files);
+    tracing::info!(on, there, "reflections: decals of the ground by their painted strength (LARP_DECAL_BLEND)");
+}
+
+/// Whether the program was among `files`, where it stays only if it is `on`.
+fn take_decal_blend<T>(on: bool, files: &mut HashMap<(String, &'static str), T>) -> bool {
+    let key = (DECAL_BLEND.to_owned(), "compute");
+    if on { files.contains_key(&key) } else { files.remove(&key).is_some() }
+}
+
+#[cfg(test)]
+#[test]
+fn the_trace_with_blended_decals_goes_only_when_switched_off() {
+    let mut files = HashMap::from([((DECAL_BLEND.to_owned(), "compute"), ()), (("0e64f14fae060d04".to_owned(), "compute"), ())]);
+    assert!(take_decal_blend(true, &mut files) && files.len() == 2);
+    assert!(take_decal_blend(false, &mut files) && files.len() == 1);
+    assert!(!take_decal_blend(true, &mut files) && off_value("0"));
 }
 
 /// The folder in the replacements' of the lamps' shadow programs for runs with Ray Reconstruction.

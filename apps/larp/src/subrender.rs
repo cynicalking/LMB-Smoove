@@ -1684,11 +1684,13 @@ fn parse_split_opt_in(raw: Option<&str>) -> bool {
     }
 }
 
-/// Pure parser for `LARP_LIGHTING_SPLIT` (default ON; `0`/`false`/`off`/`no` disables).
+/// Pure parser for `LARP_LIGHTING_SPLIT` (default OFF; `1`/`true`/`on`/`yes` turns it on).
+/// With the pass in parts whole glass faces of towers go light for single frames, two to three times a second. Filmed on
+/// one route on 2026-12-29: 17 to 26 of some 300 pictures with it, none of 579 without, and no slower on a full card.
 /// 4-way frames order Part A1 first and hold Part C at `0x15b63b4` until Part A1 ends
 /// (PR #245), eliminating the sand shadow-mask dropout while preserving the kill-switch.
 fn parse_lighting_split(raw: Option<&str>) -> bool {
-    parse_default_on_switch(raw)
+    parse_split_opt_in(raw)
 }
 
 fn lighting_split_enabled() -> bool {
@@ -4020,16 +4022,17 @@ mod tests {
     }
 
     #[test]
-    fn lighting_split_defaults_on_with_kill_switch_while_p11_split_stays_opt_in() {
-        // Lighting split & 4-way A1/C switches default ON and honor 0/false/off/no kill-switches.
+    fn both_splits_are_opt_in_and_the_4way_switches_default_on() {
+        // 4-way A1/C switches default ON and honor 0/false/off/no kill-switches.
         for on in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("on"), Some("yes"), Some("auto")] {
-            assert!(parse_lighting_split(on), "lighting on {on:?}");
             assert!(parse_default_on_switch(on), "default-on {on:?}");
         }
         for off in ["0", " 0 ", "false", "FALSE", "off", "OFF", "no", "No"] {
-            assert!(!parse_lighting_split(Some(off)), "lighting kill-switch {off}");
+            assert!(!parse_lighting_split(Some(off)), "lighting off {off}");
             assert!(!parse_default_on_switch(Some(off)), "default-on kill-switch {off}");
         }
+        assert!(!parse_lighting_split(None) && !parse_lighting_split(Some("")));
+        assert!(["1", " 1 ", "true", "on", "yes"].iter().all(|on| parse_lighting_split(Some(on))));
         // P11 split stays strictly opt-in (default OFF).
         for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("auto")] {
             assert!(!parse_split_opt_in(off), "p11 {off:?}");

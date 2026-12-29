@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -18,7 +18,7 @@ use super::super::energy::{
 };
 use super::super::hit::Camera;
 use super::super::state;
-use super::{glass, ray_views, water};
+use super::{as_read, glass, ray_views, water};
 
 pub(crate) type Slot = (usize, u64);
 pub(crate) type Lookup<'a> = &'a dyn Fn(usize, u64) -> Option<View>;
@@ -90,6 +90,8 @@ pub(crate) struct TitleView {
     counter: bool,
     words: Option<Arc<[u32; 10]>>,
     alias: Alias,
+    /// One of ours, the same in every frame ([`FIXED`]).
+    fixed: bool,
 }
 
 impl TitleView {
@@ -117,6 +119,7 @@ impl TitleView {
             counter,
             words,
             alias,
+            fixed: false,
         })
     }
 
@@ -127,6 +130,7 @@ impl TitleView {
             counter: false,
             words: None,
             alias: Alias::None,
+            fixed: false,
         }
     }
 
@@ -675,6 +679,180 @@ pub(crate) fn publish(frame: FrameKey, captures: &Mutex<Held>) {
     }
 }
 
+/// Whether what the title's water and glass passes hand to Ray Reconstruction is copied into fixed textures of ours, by the
+/// pass's own list right behind it (`LARP_RR_RAW_SURFACE_COPIES`; `0`: the title's own textures are read, as before).
+///
+/// The title records a frame's lists on several threads at a time. Where the evaluate's list was written down before the
+/// glass pass's, there was nothing of its frame yet: it took what the frame before had left, and those textures the title
+/// had given up by then, so the glass was thrown away. At a street of glass towers (2026-12-29) that took it from up to 118
+/// of 120 frames, and whole faces went bright and dark in turn. The fixed textures are the same in every frame: whichever
+/// list is written down first, the card runs the copy before the evaluate, in the order they are sent, and the evaluate
+/// reads this frame's. Holding the title's textures (step 42) could not do that, for they are other ones in each frame.
+fn copies_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(
+        &ON,
+        "LARP_RR_RAW_SURFACE_COPIES",
+        "the water's and glass's data for Ray Reconstruction is kept in textures of ours",
+    )
+}
+
+/// How many frames back a layer in textures of ours may have been seen last: the evaluate of a frame can be written down
+/// before that frame's passes, never two frames ahead of them.
+const COPIES_BACK: usize = 2;
+
+/// The layers last evaluated from fixed textures, with the frame. One that an evaluate finds nothing of may only not have
+/// been written down yet; on the card it is there by the time the evaluate runs.
+#[derive(Default)]
+struct Lately {
+    glass: Option<(u64, GlassResolve)>,
+    water: Option<(u64, WaterPrepass)>,
+    owners: Option<(u64, TitleView)>,
+}
+
+static LATELY: Mutex<Lately> = Mutex::new(Lately { glass: None, water: None, owners: None });
+
+impl Lately {
+    fn fill(&mut self, held: &mut Held, now: u64) {
+        fn keep<T: Clone>(kept: &mut Option<(u64, T)>, found: &mut Option<T>, seen: bool, now: u64, fixed: impl Fn(&T) -> bool) -> bool {
+            if seen {
+                *kept = found.as_ref().filter(|layer| fixed(layer)).map(|layer| (now, layer.clone()));
+                return false;
+            }
+            match kept {
+                Some((at, layer)) if now.wrapping_sub(*at) <= COPIES_BACK as u64 => {
+                    *found = Some(layer.clone());
+                    true
+                }
+                _ => {
+                    *kept = None;
+                    false
+                }
+            }
+        }
+        let seen = held.glass.is_some();
+        keep(&mut self.glass, &mut held.glass, seen, now, |glass| {
+            glass.layer.fixed && glass.distance.fixed && glass.owners.as_ref().is_none_or(|owners| owners.fixed)
+        });
+        let seen = held.water_seen;
+        held.water_seen |= keep(&mut self.water, &mut held.water, seen, now, |water| {
+            water.surface.fixed && water.depth.fixed && water.hit.fixed
+        });
+        let seen = held.water_owners_seen;
+        held.water_owners_seen |= keep(&mut self.owners, &mut held.water_owners, seen, now, |owners| owners.fixed);
+    }
+}
+
+struct Fixed {
+    generation: u64,
+    extent: [u32; 2],
+    format: DXGI_FORMAT,
+    copy: Arc<HostTexture>,
+    /// Something was copied into it.
+    filled: bool,
+}
+
+/// Copies that did not go: nobody had said the title's texture's layout yet, which another list takes it into. The fixed
+/// one then keeps the frame before's, which nobody sees; none at all is a flash.
+static NOT_COPIED: AtomicU64 = AtomicU64::new(0);
+/// Those of them that a program of ours made after all ([`as_read`]).
+static READ_ACROSS: AtomicU64 = AtomicU64::new(0);
+/// Which of the seven were not copied, by their place ([`fixed_place`]).
+static NOT_COPIED_AT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// The water's surface, depth and distance: those a program of ours can take ([`as_read`]).
+const BY_PROGRAM: std::ops::RangeInclusive<usize> = 0..=2;
+
+/// One for each thing the passes hand over ([`fixed_place`]).
+static FIXED: Mutex<[Option<Fixed>; 7]> = Mutex::new([const { None }; 7]);
+
+fn fixed_place(program: u64, slot: Slot) -> Option<usize> {
+    let of_glass = program == state::ALPHA_RESOLVE;
+    match (of_glass, slot) {
+        (false, WATER_SURFACE) => Some(0),
+        (false, WATER_DEPTH) => Some(1),
+        (false, WATER_HIT) => Some(2),
+        (false, WATER_OWNERS) => Some(3),
+        (true, GLASS_LAYER) => Some(4),
+        (true, GLASS_DISTANCE) => Some(5),
+        (true, GLASS_OWNERS) => Some(6),
+        _ => None,
+    }
+}
+
+/// The typed format of the fixed texture for one of `format` at `place`; `None`: not one that is copied whole.
+fn fixed_format(place: usize, format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match (place, format) {
+        (0, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS) => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        (1, DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32G8X24_TYPELESS) => Some(DXGI_FORMAT_R32_FLOAT),
+        (2 | 5, DXGI_FORMAT_R16G16_FLOAT) => Some(DXGI_FORMAT_R16G16_FLOAT),
+        (3 | 6, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS) => Some(DXGI_FORMAT_R32_UINT),
+        (4, DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_TYPELESS) => Some(DXGI_FORMAT_R32G32_UINT),
+        _ => None,
+    }
+}
+
+/// `view`, bound by the pass just recorded into `list`, copied into the fixed texture at `place`: that one's view. As it
+/// was where that does not go: a list for another queue, which the evaluate's order says nothing about, a texture in shared
+/// memory or of a kind not known here, one whose layout nobody has said.
+fn fixed(list: &HostList, view: TitleView, place: usize, ran: &Cell<bool>) -> TitleView {
+    // SAFETY: a plain query on an open list.
+    let direct = unsafe { list.list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if !direct || view.counter || view.alias == Alias::Stale || view.copy.pooled() {
+        return view;
+    }
+    // SAFETY: a plain query on a live texture.
+    let desc = unsafe { view.copy.texture.GetDesc() };
+    let (_, plain, mip, plane) = view.shape(desc.Format);
+    let extent = [u32::try_from(desc.Width).unwrap_or(0), desc.Height];
+    let (true, 0, 0, Some(format)) = (
+        plain
+            && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.DepthOrArraySize == 1
+            && desc.SampleDesc.Count == 1
+            && (place == 1 || desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0),
+        mip,
+        plane,
+        fixed_format(place, desc.Format),
+    ) else {
+        return view;
+    };
+    let generation = state::boot_generation();
+    let (copy, filled) = {
+        let mut kept = FIXED.lock().unwrap_or_else(|e| e.into_inner());
+        match &kept[place] {
+            Some(f) if f.generation == generation && f.extent == extent && f.format == format => (f.copy.clone(), f.filled),
+            _ => {
+                let flags = if BY_PROGRAM.contains(&place) { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+                let Ok(texture) = super::super::stable_texture_with(extent, format, flags) else { return view };
+                let copy = Arc::new(HostTexture::always_read(texture));
+                kept[place] = Some(Fixed { generation, extent, format, copy: copy.clone(), filled: false });
+                (copy, false)
+            }
+        }
+    };
+    let whole = desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0 && desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS;
+    let mut copied = whole && super::super::copy_to_stable(list, &view.copy, &copy.texture, extent, desc.Format).is_ok();
+    if !copied && BY_PROGRAM.contains(&place) {
+        let by = if view.kind == Kind::Shader { as_read::read } else { as_read::written };
+        copied = by(list, &view.copy.texture, &copy.texture, extent, format).is_ok();
+        if copied {
+            list.hold(Box::new(view.copy.clone()));
+            READ_ACROSS.fetch_add(1, Relaxed);
+            ran.set(true);
+        }
+    }
+    if !copied {
+        NOT_COPIED.fetch_add(1, Relaxed);
+        NOT_COPIED_AT[place].fetch_add(1, Relaxed);
+        if !filled {
+            return view;
+        }
+    } else if !filled && let Some(f) = &mut FIXED.lock().unwrap_or_else(|e| e.into_inner())[place] && Arc::ptr_eq(&f.copy, &copy) {
+        f.filled = true;
+    }
+    TitleView { copy, kind: Kind::Shader, counter: false, words: None, alias: Alias::None, fixed: true }
+}
+
 fn view_of(list: &HostList, lookup: Lookup<'_>, slot: Slot, kind: Kind) -> Option<TitleView> {
     TitleView::bound(list, lookup(slot.0, slot.1), true).filter(|view| view.kind == kind)
 }
@@ -691,12 +869,19 @@ pub(crate) fn note(
     frame: FrameKey,
     program: u64,
     lookup: Lookup<'_>,
+    ran: &Cell<bool>,
     bias: impl FnOnce() -> Option<Bias>,
 ) -> bool {
     note_views(
         frame,
         program,
-        |slot, kind| view_of(list, lookup, slot, kind),
+        |slot, kind| {
+            let view = view_of(list, lookup, slot, kind)?;
+            Some(match fixed_place(program, slot).filter(|_| copies_wanted() && state::boot_mode()) {
+                Some(place) => fixed(list, view, place, ran),
+                None => view,
+            })
+        },
         bias,
     )
 }
@@ -806,6 +991,9 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
     if held.fill_from(&mut before) {
         FRAME_BEFORE.fetch_add(1, Relaxed);
     }
+    if let FrameKey::Boot { sequence, .. } = frame {
+        LATELY.lock().unwrap_or_else(|e| e.into_inner()).fill(&mut held, sequence);
+    }
     before.note_unused();
     if held.is_empty() {
         RING_MISS.fetch_add(1, Relaxed);
@@ -867,6 +1055,11 @@ pub(crate) struct Counts {
     /// Evaluates that took a layer from the frame just before.
     pub frame_before: u64,
     pub predicated_captures: u64,
+    pub not_copied_at: [u64; 7],
+    /// [`READ_ACROSS`].
+    pub read_across: u64,
+    /// [`NOT_COPIED`].
+    pub not_copied: u64,
     /// [`NO_LAYOUT_BY`]: shared memory, given up, not said.
     pub water_no_layout: [u64; 3],
     pub glass_no_layout: [u64; 3],
@@ -908,6 +1101,9 @@ pub(crate) fn counts() -> Counts {
         ring_miss: RING_MISS.load(Relaxed),
         frame_before: FRAME_BEFORE.load(Relaxed),
         predicated_captures: PREDICATED_CAPTURES.load(Relaxed),
+        read_across: READ_ACROSS.load(Relaxed),
+        not_copied_at: NOT_COPIED_AT.each_ref().map(|n| n.load(Relaxed)),
+        not_copied: NOT_COPIED.load(Relaxed),
         water_no_layout: NO_LAYOUT_BY[0].each_ref().map(|n| n.load(Relaxed)),
         glass_no_layout: NO_LAYOUT_BY[1].each_ref().map(|n| n.load(Relaxed)),
     }
@@ -1033,6 +1229,7 @@ fn water_layer<'a>(
     scene: &Scene<'a>,
 ) -> Result<(water::Inputs<'a>, Vec<Request<'a>>), &'static str> {
     water::prepare()?;
+    as_read::prepare()?;
     let render = scene.render;
     let grid = ray_grid(noted.hit.resource(), render, scene.grid);
     texture_desc(noted.surface.resource(), render)?;
@@ -1878,6 +2075,129 @@ mod tests {
         held_of(&mut frames(), of_before).water_owners_seen = true;
         assert!(take_for_eval(key(80_051)).is_empty());
         frames().retain(|(of, _)| !matches!(of, FrameKey::Boot { sequence: 80_000..=80_060, .. }));
+    }
+
+    /// The evaluate's list written down before the glass pass's of the same frame, sent behind it: with the title's own
+    /// textures it read the frame before's. The fixed one is this frame's by the time the card reads it.
+    #[test]
+    fn rrraw_an_evaluate_written_down_first_reads_the_glass_of_its_own_frame() {
+        let host = crate::host::host().unwrap();
+        let mut f = Fixture::on_device(host.device.clone());
+        let shader_resource = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let mut of_frame = |value: u16| {
+            let bytes: Vec<u8> = [value, 0].repeat(32).iter().flat_map(|word| word.to_le_bytes()).collect();
+            let texture = f.texture([8, 4], DXGI_FORMAT_R16G16_FLOAT, 4, &bytes, GUIDES_READ, false);
+            TitleView::of_copy(Arc::new(HostTexture::new_for_test(texture, shader_resource)), Kind::Shader)
+        };
+        let (before, now) = (of_frame(0x3c00), of_frame(0x4000));
+        let place = fixed_place(state::ALPHA_RESOLVE, GLASS_DISTANCE).unwrap();
+        let lists = [(); 3].map(|()| host.new_list().unwrap());
+        let [glass_before, evaluate, glass_now] = &lists;
+        let kept = fixed(glass_before, before, place, &Cell::new(false));
+        assert!(kept.fixed);
+        assert_eq!(kept.facts(evaluate, Use::Read, RAY_FORMATS, [8, 4]).layout, Some(shader_resource));
+        // The evaluate is written down here, and the glass of its frame only after it.
+        let upload = std::mem::replace(&mut f.list, evaluate.list.clone());
+        let read = f.read(kept.resource(), 4, GUIDES_READ);
+        let again = fixed(glass_now, now, place, &Cell::new(false));
+        assert!(Arc::ptr_eq(&kept.copy, &again.copy), "one texture for every frame");
+        f.run_lists(&[&upload, &glass_before.list, &glass_now.list, &f.list]);
+        assert!(read.u16_words().chunks_exact(2).all(|texel| texel[0] == 0x4000), "this frame's, not the one before's");
+    }
+
+    /// The water's depth, whose layout nobody has said while the water pass is written down: a program of ours reads it
+    /// across, and the title's state is to be set again.
+    #[test]
+    fn rrraw_the_waters_depth_is_read_across_where_nobody_knows_its_layout() {
+        let host = crate::host::host().unwrap();
+        let mut f = Fixture::on_device(host.device.clone());
+        let values: Vec<f32> = (0..20 * 12).map(|k| k as f32 / 256.0).collect();
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let texture = f.texture([20, 12], DXGI_FORMAT_R32_FLOAT, 4, &bytes, GUIDES_READ, false);
+        let view = TitleView::of_copy(Arc::new(HostTexture::new_for_test(texture, barriers::LAYOUT_UNDEFINED)), Kind::Shader);
+        view.copy.note_recorded_layout0(barriers::LAYOUT_UNDEFINED);
+        let list = host.new_list().unwrap();
+        let ran = Cell::new(false);
+        let kept = fixed(&list, view, fixed_place(state::WATER, WATER_DEPTH).unwrap(), &ran);
+        assert!(kept.fixed && ran.get());
+        // The distance, which the water pass writes: read back out of the writable texture.
+        let halves: Vec<u8> = (0..20 * 12 * 2u16).flat_map(|k| (0x3c00 + k).to_le_bytes()).collect();
+        let hit = f.texture([20, 12], DXGI_FORMAT_R16G16_FLOAT, 4, &halves, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+        let hit = TitleView::of_copy(Arc::new(HostTexture::new_for_test(hit, barriers::LAYOUT_UNDEFINED)), Kind::Unordered);
+        hit.copy.note_recorded_layout0(barriers::LAYOUT_UNDEFINED);
+        let of_hit = fixed(&list, hit, fixed_place(state::WATER, WATER_HIT).unwrap(), &ran);
+        assert!(of_hit.fixed);
+        let upload = std::mem::replace(&mut f.list, host.new_list().unwrap().list.clone());
+        let read = f.read(kept.resource(), 4, GUIDES_READ);
+        let read_hit = f.read(of_hit.resource(), 4, GUIDES_READ);
+        f.run_lists(&[&upload, &list.list, &f.list]);
+        assert_eq!(read_hit.u16_words(), (0..20 * 12 * 2u16).map(|k| 0x3c00 + k).collect::<Vec<_>>());
+        let got: Vec<f32> = read.u32_words().iter().map(|w| f32::from_bits(*w)).collect();
+        assert_eq!(got, values);
+    }
+
+    #[test]
+    fn rrraw_what_is_no_plain_texture_of_the_known_kind_stays_the_titles() {
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let picture = |format| TitleView::of_copy(
+            Arc::new(HostTexture::always_read(crate::rrraw::stable_texture([4, 4], format).unwrap())), Kind::Shader,
+        );
+        // An owners' texture at the place of the distance, a stale view, a view with a counter.
+        assert!(!fixed(&list, picture(DXGI_FORMAT_R32_UINT), 5, &Cell::new(false)).fixed);
+        assert!(!fixed(&list, TitleView { alias: Alias::Stale, ..picture(DXGI_FORMAT_R16G16_FLOAT) }, 5, &Cell::new(false)).fixed);
+        assert!(!fixed(&list, TitleView { counter: true, ..picture(DXGI_FORMAT_R16G16_FLOAT) }, 5, &Cell::new(false)).fixed);
+        assert!(fixed(&list, picture(DXGI_FORMAT_R16G16_FLOAT), 5, &Cell::new(false)).fixed);
+        // One whose layout nobody has said yet: the frame before's stands in, once there is one (place 6 is this test's own; the water's come over by a program).
+        let unsaid = || {
+            let view = picture(DXGI_FORMAT_R32_UINT);
+            view.copy.stated([u32::MAX, 0, 0, 0, 0, 0], barriers::LAYOUT_UNDEFINED);
+            view.copy.note_recorded_layout0(barriers::LAYOUT_UNDEFINED);
+            view
+        };
+        assert!(!fixed(&list, unsaid(), 6, &Cell::new(false)).fixed);
+        let first = fixed(&list, picture(DXGI_FORMAT_R32_UINT), 6, &Cell::new(false));
+        let next = fixed(&list, unsaid(), 6, &Cell::new(false));
+        assert!(first.fixed && next.fixed && Arc::ptr_eq(&first.copy, &next.copy));
+        list.close();
+        // Every slot the two passes hand over has its own place, and no other slot one.
+        let water = [WATER_SURFACE, WATER_DEPTH, WATER_HIT].map(|slot| fixed_place(state::WATER, slot));
+        let glass = [GLASS_LAYER, GLASS_DISTANCE, GLASS_OWNERS].map(|slot| fixed_place(state::ALPHA_RESOLVE, slot));
+        let mut all: Vec<usize> = water.into_iter().chain(glass).chain([fixed_place(state::WATER_RESOLVE, WATER_OWNERS)]).map(Option::unwrap).collect();
+        all.sort_unstable();
+        assert_eq!(all, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(fixed_place(state::ALPHA_RESOLVE, FRAME), None);
+    }
+
+    /// A layer in the fixed textures counts as there for two frames after it was last seen; one of the title's never.
+    #[test]
+    fn rrraw_a_layer_not_yet_written_down_is_taken_for_there_and_not_for_long() {
+        let picture = |fixed| TitleView { fixed, ..TitleView::of_copy(test_owners_copy(), Kind::Shader) };
+        let with = |fixed| Held {
+            glass: Some(GlassResolve { layer: picture(fixed), distance: picture(fixed), owners: Some(picture(fixed)) }),
+            water: Some(WaterPrepass { surface: picture(fixed), depth: picture(fixed), hit: picture(fixed), bias: Bias::Cpu(0.0) }),
+            water_owners: Some(picture(fixed)),
+            water_seen: true,
+            water_owners_seen: true,
+        };
+        let there = |held: &Held| [held.glass.is_some(), held.water.is_some(), held.water_owners.is_some()];
+        let mut lately = Lately::default();
+        lately.fill(&mut with(true), 100);
+        for (now, expected) in [(101, true), (102, true), (103, false), (104, false)] {
+            let mut held = Held::default();
+            lately.fill(&mut held, now);
+            assert_eq!(there(&held), [expected; 3], "frame {now}");
+        }
+        lately.fill(&mut with(false), 200);
+        let mut held = Held::default();
+        lately.fill(&mut held, 201);
+        assert_eq!(there(&held), [false; 3], "the title's own are gone by the next frame");
+        // Water that the title says is not there is not there.
+        lately.fill(&mut with(true), 300);
+        lately.fill(&mut Held { water_seen: true, water_owners_seen: true, ..Held::default() }, 301);
+        let mut held = Held::default();
+        lately.fill(&mut held, 302);
+        assert_eq!(there(&held), [true, false, false]);
     }
 
     #[test]

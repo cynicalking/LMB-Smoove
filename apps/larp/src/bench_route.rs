@@ -12,6 +12,10 @@
 //! - `hold <sec>`                               alias for per-zone `settle`
 //! - `fov <deg>`                                camera vertical FOV in degrees (default 50)
 //! - `fixed_dt <sec>`                           optional deterministic step: frame n -> t = n * fixed_dt
+//! - `player follow|stay`                     the player goes along with the camera, unseen and unharmed, a little above it
+//!                                            (default stay: frozen where the save put them, so people and cars gather there)
+//! - `focus on|off`                           whether the title is told to load around the camera (default on); off, it loads
+//!                                            around the player, as in play
 //! - `zone <name> [<duration_sec>]`             starts a zone (duration defaults to last point's t_sec)
 //! - `clock <h>`                                sets zone clock at t=0 (m=0, s=0; integral floats like `12.0` accepted)
 //! - `clock <at_sec> <h>`                       scheduled zone clock change (m=0, s=0)
@@ -45,6 +49,14 @@ const DESTROY_CAM: Native = Native { rva: 0x3CD00E0, cells: 2 };
 const SET_FOCUS_POS_AND_VEL: Native = Native { rva: 0x446A220, cells: 4 };
 const CLEAR_FOCUS: Native = Native { rva: 0x445C750, cells: 0 };
 const FREEZE_ENTITY_POSITION: Native = Native { rva: 0x3C08A00, cells: 3 };
+// The three the player is moved with, as LarpSandwich calls them (`scene/world.rs`, `put_car`; the names are Darner's, GPL-3.0-or-later).
+const SET_ENTITY_COORDS: Native = Native { rva: 0x3C13760, cells: 9 };
+const SET_ENTITY_HEADING: Native = Native { rva: 0x3C13B80, cells: 3 };
+const SET_ENTITY_VELOCITY: Native = Native { rva: 0x3C14F10, cells: 4 };
+const SET_ENTITY_VISIBLE: Native = Native { rva: 0x3C14F80, cells: 3 };
+const SET_ENTITY_INVINCIBLE: Native = Native { rva: 0x3C14370, cells: 3 };
+/// How far above the camera the player goes along: over the cars, which would stop for them.
+const PLAYER_ABOVE_M: f32 = 3.0;
 const SET_CLOCK_TIME: Native = Native { rva: 0x3CD69A0, cells: 4 };
 const SET_WEATHER_TYPE: Native = Native { rva: 0x3E920D0, cells: 7 };
 const GET_FINAL_RENDERED_CAM_COORD: Native = Native { rva: 0x3CD2F10, cells: 0 };
@@ -116,6 +128,10 @@ pub struct Route {
     pub settle: f32,
     pub fov: f32,
     pub fixed_dt: Option<f32>,
+    /// The player goes along with the camera ([`PLAYER_ABOVE_M`]).
+    pub player_follows: bool,
+    /// The title is told to load around the camera.
+    pub focus: bool,
     pub zones: Vec<Zone>,
 }
 
@@ -158,6 +174,8 @@ pub fn parse_route(text: &str) -> Result<Route, String> {
         settle: 3.0,
         fov: 50.0,
         fixed_dt: None,
+        player_follows: false,
+        focus: true,
         zones: Vec::new(),
     };
     let mut explicit_durations: Vec<Option<f32>> = Vec::new();
@@ -199,6 +217,20 @@ pub fn parse_route(text: &str) -> Result<Route, String> {
             }
             "start" => route.start = parse_f32(0)?.clamp(0.0, 600.0),
             "fov" => route.fov = parse_f32(0)?.clamp(10.0, 120.0),
+            "player" => {
+                route.player_follows = match rest.as_slice() {
+                    ["follow"] => true,
+                    ["stay"] => false,
+                    _ => return Err(bad()),
+                }
+            }
+            "focus" => {
+                route.focus = match rest.as_slice() {
+                    ["on"] => true,
+                    ["off"] => false,
+                    _ => return Err(bad()),
+                }
+            }
             "fixed_dt" => {
                 let dt = parse_f32(0)?;
                 if !(dt > 0.0 && dt <= 1.0) {
@@ -872,6 +904,9 @@ impl State {
         mut call: impl FnMut(Native, &[u64]),
     ) {
         let was_taken = std::mem::replace(&mut self.taken, taken);
+        if !self.route.focus {
+            return;
+        }
         if taken {
             let p = vector_cells(pos);
             let v = vector_cells(vel);
@@ -975,6 +1010,10 @@ unsafe fn cleanup_camera_and_ped(base: usize, s: &mut State) {
         let _ = unsafe { call_native(base, CLEAR_FOCUS, &[]) };
         if s.ped != [0, 0] {
             let _ = unsafe { call_native(base, FREEZE_ENTITY_POSITION, &[s.ped[0], s.ped[1], 0]) };
+            if s.route.player_follows {
+                let _ = unsafe { call_native(base, SET_ENTITY_VISIBLE, &[s.ped[0], s.ped[1], 1]) };
+                let _ = unsafe { call_native(base, SET_ENTITY_INVINCIBLE, &[s.ped[0], s.ped[1], 0]) };
+            }
         }
     }
     s.cam = 0;
@@ -1090,6 +1129,17 @@ unsafe fn place_camera(
         raw_vel
     };
     s.at = pos;
+    if s.route.player_follows && s.ped != [0, 0] {
+        let (ped, at) = (s.ped, vector_cells([pos[0], pos[1], pos[2] + PLAYER_ABOVE_M]));
+        let v = vector_cells(vel);
+        for (native, args) in [
+            (SET_ENTITY_COORDS, &[ped[0], ped[1], at[0], at[1], 0, 1, 1, 0, float_bits(-1.0)][..]),
+            (SET_ENTITY_HEADING, &[ped[0], ped[1], float_bits(yaw.to_radians())][..]),
+            (SET_ENTITY_VELOCITY, &[ped[0], ped[1], v[0], v[1]][..]),
+        ] {
+            let _ = unsafe { call_native(base, native, args) };
+        }
+    }
     vel
 }
 
@@ -1153,6 +1203,10 @@ unsafe fn create_camera(
     let _ = unsafe { call_native(base, RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]) };
     if s.ped != [0, 0] {
         let _ = unsafe { call_native(base, FREEZE_ENTITY_POSITION, &[s.ped[0], s.ped[1], 1]) };
+        if s.route.player_follows {
+            let _ = unsafe { call_native(base, SET_ENTITY_VISIBLE, &[s.ped[0], s.ped[1], 0]) };
+            let _ = unsafe { call_native(base, SET_ENTITY_INVINCIBLE, &[s.ped[0], s.ped[1], 1]) };
+        }
     }
     Ok(())
 }
@@ -1567,6 +1621,27 @@ unsafe fn step_locked(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_player_stays_and_the_title_loads_around_the_camera_unless_the_route_says_otherwise() {
+        let route = |more: &str| parse_route(&format!("{more}\nzone a\npoint 0 0 0 0 0 0\npoint 1 1 0 0 0 0\n"));
+        let plain = route("").unwrap();
+        assert!(!plain.player_follows && plain.focus);
+        let along = route("player follow\nfocus off").unwrap();
+        assert!(along.player_follows && !along.focus);
+        let back = route("player follow\nplayer stay\nfocus off\nfocus on").unwrap();
+        assert!(!back.player_follows && back.focus);
+        for wrong in ["player", "player goes", "focus", "focus 1 2"] {
+            assert!(route(wrong).is_err(), "{wrong}");
+        }
+        // Without the focus the title is not told anything, wherever the camera is.
+        let mut s = State::new(along);
+        let mut calls = 0;
+        for taken in [true, true, false] {
+            s.update_focus(taken, [1.0; 3], [0.0; 3], |_, _| calls += 1);
+        }
+        assert_eq!(calls, 0);
+    }
 
     #[test]
     fn parse_clean_route_with_fixed_dt_clock_weather_and_points() {

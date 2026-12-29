@@ -5,6 +5,8 @@ ray-traced shadows of lamps (`CS_TraceShadowRays_*`, `CS_DenoiseShadowMaskPoisso
 (`CS_RTShadowTrace32*`, `CS_RTDistant*`). The build compiles them to `target/shader-replace/`; ship that
 folder's contents as `bin/shader-replace/`. Changed from Fidelity's: the number of extra sun rays comes from
 `LARP_SUN_RAYS` (`sun_ss_rays` in `sun_supersample.hlsli`, `crates/larp-gpu/src/rr_sun.rs`).
+Also Fidelity's: the reflections' trace `6d7fe7745ab9c6d8` with `ray_bin_counts.hlsli`. Ours in it: decals of the ground count by
+their painted strength (`decal_strength.hlsli`; `LARP_DECAL_BLEND=0` leaves the program out).
 Everything below is LMB's own note on the folder.
 
 In v0.6.0 all title shaders (ray-query sites, non-RT compute/pixel/mesh rules, and HDR/vignette
