@@ -76,13 +76,20 @@ jobs:
             throw "Opus header still missing"
           }
 
+      - name: Configure MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Build LMB for Intel AVX2
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-cpu=x86-64-v3"
           CC_x86_64_pc_windows_msvc: "cl.exe"
         run: |
+          Get-Command cl.exe -ErrorAction Stop
           cargo build --profile release-znver5 --locked --target x86_64-pc-windows-msvc -p larp
+
 
       - name: Build Launcher
         shell: pwsh
