@@ -436,6 +436,10 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
 }
 
 fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resource, &'static str> {
+    stable_texture_with(extent, format, D3D12_RESOURCE_FLAG_NONE)
+}
+
+fn stable_texture_with(extent: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Result<ID3D12Resource, &'static str> {
     energy::check_extent(extent)?;
     let host = crate::host::host().ok_or("no host device for raw reflections")?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -447,6 +451,7 @@ fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resourc
         MipLevels: 1,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
         ..Default::default()
     };
     let mut resource = None;
@@ -603,6 +608,13 @@ fn surface_capture_frame(boot: Option<BootFrame>, lookup: Lookup<'_>) -> Option<
 
 /// Runs what the raw chain owes after a title compute dispatch of `program`; true when a host pass was recorded and the title's state must be set again.
 pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot: Option<BootFrame>) -> bool {
+    let ran = std::cell::Cell::new(false);
+    let owed = owed_after(list, program, lookup, boot, &ran);
+    owed || ran.get()
+}
+
+/// `ran`: whether handing the water's and glass's data over took a program of ours.
+fn owed_after(list: &HostList, program: u64, lookup: Lookup<'_>, boot: Option<BootFrame>, ran: &std::cell::Cell<bool>) -> bool {
     let Some(role) = state::role_of(program) else {
         return false;
     };
@@ -613,7 +625,7 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
             // A zero-count indirect dispatch does not produce readable guides.
             surfaces::note_predicated_capture();
         } else {
-            surfaces::note(list, key, program, lookup, || {
+            surfaces::note(list, key, program, lookup, ran, || {
                 let (slot, dwords) = surfaces::FRAME;
                 match resolve_gpu_constant_slice::<{ surfaces::BIAS_BYTES }>(list, lookup(slot, dwords))? {
                     ConstantSlice::Cpu(bytes) => surfaces::Bias::of_bytes(&bytes),
@@ -1327,7 +1339,7 @@ fn present_armed(list: &HostList) {
             water_unused = counts.water_unused, glass_unused = counts.glass_unused,
             water_superseded = counts.water_superseded, glass_superseded = counts.glass_superseded,
             ring_miss = counts.ring_miss, predicated_captures = counts.predicated_captures,
-            frame_before = counts.frame_before,
+            frame_before = counts.frame_before, not_copied = counts.not_copied, not_copied_at = ?counts.not_copied_at, read_across = counts.read_across,
             water_no_layout = ?counts.water_no_layout, glass_no_layout = ?counts.glass_no_layout,
             "LARP_RR_RAW_SURFACES"
         );

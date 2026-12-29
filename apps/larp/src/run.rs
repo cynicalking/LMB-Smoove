@@ -559,6 +559,7 @@ pub fn run(
     crate::texture_ask::install(&hash, image.base());
     crate::texture_hold::install(&hash, image.base());
     crate::water_glass::install(&hash, image.base());
+    crate::window_fade::install(&hash, image.base());
     crate::hooks::phone_exposure(&hash, image.base());
     crate::hooks::dyn_compaction(&hash, image.base());
     crate::hooks::tlas_audit(&hash, image.base());

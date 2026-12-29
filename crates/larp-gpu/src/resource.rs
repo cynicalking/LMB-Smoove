@@ -2525,6 +2525,13 @@ impl HostTexture {
         }
     }
 
+    /// A texture of the layer's own that every list leaves readable by shaders (`crate::rrraw`'s fixed ones: made in the
+    /// legacy read states, taken out of them and put back within one list).
+    pub(crate) fn always_read(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+        HostTexture::new(texture, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32)
+    }
+
     /// A texture of the layer's own that rests in legacy state `rest`
     /// ([`HostTexture::rest`]).
     fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {

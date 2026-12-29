@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::energy::{GUIDES_READ, ReadView, WriteView, check_extent, check_texture};
 use super::hit::Camera;
 
+pub(crate) mod as_read;
 pub(crate) mod glass;
 pub(crate) mod kept_finish;
 pub(crate) mod specular_motion;
