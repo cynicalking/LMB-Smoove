@@ -1,0 +1,92 @@
+
+name: Build LMB Smoove Intel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Install DirectX Shader Compiler
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -match '^dxc_.*\.zip$' } | Select-Object -First 1
+
+          if (-not $asset) {
+            throw "DXC package not found"
+          }
+
+          Invoke-WebRequest $asset.browser_download_url -OutFile dxc.zip
+          Expand-Archive dxc.zip -DestinationPath dxc -Force
+
+          $dxc = Get-ChildItem dxc -Recurse -Filter dxc.exe |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } |
+            Select-Object -First 1
+
+          if (-not $dxc) {
+            throw "DXC x64 not found"
+          }
+
+          "DXC_RENODX=$($dxc.FullName)" >> $env:GITHUB_ENV
+
+      - name: Build LMB for Intel AVX2
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: |
+          cargo build --profile release-znver5 --locked --target x86_64-pc-windows-msvc -p larp
+
+      - name: Build Launcher
+        shell: pwsh
+        working-directory: launcher
+        run: |
+          cargo build --release --locked -p larp-launcher
+
+      - name: Package files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path output/bin
+
+          Copy-Item "target/x86_64-pc-windows-msvc/release-znver5/larp.exe" "output/bin/larp.exe"
+
+          $launcher = Get-ChildItem -Path . -Recurse -Filter larp-launcher.exe |
+            Where-Object { $_.FullName -match '[\\/]release[\\/]' } |
+            Select-Object -First 1
+
+          if (-not $launcher) {
+            throw "Launcher executable not found"
+          }
+
+          Copy-Item $launcher.FullName "output/larp-launcher.exe"
+
+          Copy-Item "target/shader-replace" "output/bin/shader-replace" -Recurse
+
+          Copy-Item LICENSE output/
+          Copy-Item README.md output/
+
+      - name: Upload compiled files
+        uses: actions/upload-artifact@v4
+        with:
+          name: LMB-Smoove-Intel-AVX2
+          path: output/
+          retention-days: 14
