@@ -1,16 +1,18 @@
 # Changelog
 
-LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.2, 29 December 2026.
+LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.3, 30 December 2026.
 
-## Since 1.0.2, in the source only
+## New in 1.0.3
 
-30 December 2026, steps 102 to 106. There is no download with these yet. All of it is tested, **none of it has been judged in play, and what it costs is not measured.**
-
-- Trees no longer vanish and come back while you drive. Their models are to reach two and a half times as far since step 76, but the game wrote its own distance over that again: models faded out far too soon, and their flat pictures came too late. The longer distance really holds now, so many more trees are drawn. If green places get slow, set **3D tree distance** in the launcher to 2 or 1.5.
+- Trees no longer vanish and come back while you drive. Their models are to reach two and a half times as far since step 76, but the game wrote its own distance over that again: models faded out far too soon, and their flat pictures came too late. The longer distance really holds now, so more trees are drawn.
 - Small trees, palms and bushes keep their detail farther out, each with a setting of its own in the launcher: **Small tree detail distance** (4 times, was 1.5) and **Bush and plant detail distance** (2.5 times, was 1.5).
 - Bounced light has two levels above High: **Higher**, with four times as many light probes, and **Ultra**, with sixteen times. Both are for the fastest cards. **`ultra` in `lmb.toml` was held at High before unless a second switch was on. It is really Ultra now, and dearer.**
 - Without a frame-rate limit the game told its scripts that it runs at 1,000 frames a second. They hear 60 now. A script that counts frames would have waited many times too long.
-- Raw reflections ask Windows about memory once and not before every read. This saves processor time.
+- Raw reflections ask Windows about memory once and not before every read. This is meant to save processor time.
+
+**What it costs:** roughly 1 to 2 ms a frame at 4K on an RTX 5090, before frame generation, read from two sessions at different places. If green places get slow, set **3D tree distance** in the launcher to 2 or 1.5.
+
+**How sure we are:** the trees were looked at and measured in play. Higher and Ultra have only been tested outside the game so far, and nobody has judged how they look or what they cost. **Still open:** now and then a tree changes to its finest model only a few metres in front of you.
 
 ## New in 1.0.2
 
@@ -144,9 +146,9 @@ Steps 58, 67, 68, 74 and 77 give way by themselves while memory is short.
 | # | Kind | What changed | State |
 |---|---|---|---|
 | 76 | Better | Trees are full models two and a half times as far out before a flat picture takes their place. At one spot that was 268 full trees instead of 138. For most trees it did not hold until step 105 | Measured |
-| 105 | Fixed | Trees that vanish and come back while driving, and trees that did not keep to the longer distance of step 76. As it puts the map together, the game wrote its own distance over ours. In 35 seconds of driving, groups of trees went to or from nothing 1,044 times while their flat pictures were held back | Cause measured in the running game, the mend not judged |
+| 105 | Fixed | Trees that vanish and come back while driving, and trees that did not keep to the longer distance of step 76. As it puts the map together, the game wrote its own distance over ours. In 35 seconds of driving, groups of trees went to or from nothing 1,044 times while their flat pictures were held back | Confirmed in play; measured: none in two samples of 30 seconds, 694 in one before |
 | 73 | Fixed | `tree_quality` works on all 801 kinds of trees and plants (403 before). High moves their detail twice as far out, Ultra four times | Measured for large trees |
-| 106 | Better | Small trees and bushes changed their models 15 to 45 m in front of the player, for step 91 held them back. Three sizes now, each with a setting: trees 4 times as far, small trees 4, bushes 2.5. And a model that has nothing to draw in a pass is no longer replaced by a coarser one | Not judged |
+| 106 | Better | Small trees and bushes changed their models 15 to 45 m in front of the player, for step 91 held them back. Three sizes now, each with a setting: trees 4 times as far, small trees 4, bushes 2.5. And a model that has nothing to draw in a pass is no longer replaced by a coarser one | Measured: at 20 to 40 m small plants are in full detail in 88 % of readings, 27 % before. Some trees still change close by |
 | 75 | Better | Real buildings stand twice as far out before a plain version takes their place. It did not help the blocky tower it was made for | Measured |
 | 17 | Fixed | Hair and parts of the world vanishing for a frame in full scenes | Not judged |
 | 8 | Fixed | Objects vanishing for single frames, and a jump in brightness when the phone comes up | Not judged |
@@ -219,6 +221,7 @@ Steps 58, 67, 68, 74 and 77 give way by themselves while memory is short.
 
 ## Known and still open
 
+- Now and then a tree that changes to its finest model only a few metres away. About one reading in seven of large trees is a step off, mostly too coarse (step 106 did not end that).
 - A mirror whose picture flashes, and stutters while one walks.
 - Trails behind people, and construction mesh that boils: step 78 is meant to settle both.
 - White parts of clouds that vanish when the camera turns.
@@ -256,7 +259,7 @@ Since step 81 they are in the program: choose the preset **It's Over (High End P
 | 28 December 2026 | 80 to 84 | Shadows for lights from 2.5 m reach, UI brightness, LMB Smoove with its launcher, film grain, updates of its own (1.0.0) |
 | 28 December 2026 | 85 to 95 | Trees and bushes in the water, strip lights on boats and cars, room for plants and objects, textures at the right level, houses with strings of lights, RCAS (1.0.1) |
 | 29 December 2026 | 96 to 101 | Glass towers and rooms that flash, white roads in reflections, data of glass and water (1.0.2) |
-| 30 December 2026 | 102 to 106 | Trees that vanish while driving, detail of small trees and bushes, two more levels of bounced light, the frame rate scripts hear, less work for raw reflections (source only) |
+| 30 December 2026 | 102 to 106 | Trees that vanish while driving, detail of small trees and bushes, two more levels of bounced light, the frame rate scripts hear, less work for raw reflections (1.0.3) |
 
 Step 10 is documentation only.
 
