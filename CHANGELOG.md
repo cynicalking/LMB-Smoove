@@ -2,6 +2,16 @@
 
 LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.2, 29 December 2026.
 
+## Since 1.0.2, in the source only
+
+30 December 2026, steps 102 to 106. There is no download with these yet. All of it is tested, **none of it has been judged in play, and what it costs is not measured.**
+
+- Trees no longer vanish and come back while you drive. Their models are to reach two and a half times as far since step 76, but the game wrote its own distance over that again: models faded out far too soon, and their flat pictures came too late. The longer distance really holds now, so many more trees are drawn. If green places get slow, set **3D tree distance** in the launcher to 2 or 1.5.
+- Small trees, palms and bushes keep their detail farther out, each with a setting of its own in the launcher: **Small tree detail distance** (4 times, was 1.5) and **Bush and plant detail distance** (2.5 times, was 1.5).
+- Bounced light has two levels above High: **Higher**, with four times as many light probes, and **Ultra**, with sixteen times. Both are for the fastest cards. **`ultra` in `lmb.toml` was held at High before unless a second switch was on. It is really Ultra now, and dearer.**
+- Without a frame-rate limit the game told its scripts that it runs at 1,000 frames a second. They hear 60 now. A script that counts frames would have waited many times too long.
+- Raw reflections ask Windows about memory once and not before every read. This saves processor time.
+
 ## New in 1.0.2
 
 - Glass faces of towers no longer turn light for single moments.
@@ -74,7 +84,7 @@ Most of it has been played for one evening only, some of it not at all: see the 
 | 88 | Fixed | Trees and bushes no longer drop out of reflections in dense woods; swaying plants cost the rays less there | Not judged |
 | 89 | Fixed | Distant things no longer load and unload every 0.4 seconds for some scripts | Not judged |
 | 90 | Fixed | Room for twice as many detailed objects before the game ends itself | Not judged |
-| 91 | Better | Small plants use less detail far away; trees and palms keep theirs | Not judged |
+| 91 | Better | Small plants use less detail far away; trees and palms keep theirs. It held back small trees and palms as well; replaced by step 106 | Replaced |
 | 92 | Fixed | Textures are read at the right level where materials blend: fewer specks and less shimmer | Not judged |
 | 94 | Fixed | Houses whose string of lights is part of the same building cast shadows and are in reflections and bounced light; the sun shone through them | Measured; by lamps and a flashlight looked at and right |
 | 95 | New | Sharpening is RCAS, the one RenoDX's mods have, in place of CAS | Measured |
@@ -112,6 +122,7 @@ Most of it has been played for one evening only, some of it not at all: see the 
 | 60 | Fixed | Bounced light that boils on leaves and in the shade, by the game's full memory. Replaced by the middle value of step 78 because of the trails | Off |
 | 61 | Better | A steadier version of the same light. Suspected of trails behind people | Off |
 | 4 | Fixed | The light probes of the Ultra level of global illumination | Not judged |
+| 102 | New | Two levels above High: Higher, with a light probe every 16 pixels, and Ultra, every 8 (High: 32). The programs that send the probes' rays run in as many parts as they need, or the bottom of the picture would keep old light | Tested on the card, not in the game |
 
 ## Textures
 
@@ -132,8 +143,10 @@ Steps 58, 67, 68, 74 and 77 give way by themselves while memory is short.
 
 | # | Kind | What changed | State |
 |---|---|---|---|
-| 76 | Better | Trees are full models two and a half times as far out before a flat picture takes their place. At one spot that was 268 full trees instead of 138 | Measured |
-| 73 | Fixed | `tree_quality` works on all 801 kinds of trees and plants (403 before). High moves their detail twice as far out, Ultra four times | Not judged |
+| 76 | Better | Trees are full models two and a half times as far out before a flat picture takes their place. At one spot that was 268 full trees instead of 138. For most trees it did not hold until step 105 | Measured |
+| 105 | Fixed | Trees that vanish and come back while driving, and trees that did not keep to the longer distance of step 76. As it puts the map together, the game wrote its own distance over ours. In 35 seconds of driving, groups of trees went to or from nothing 1,044 times while their flat pictures were held back | Cause measured in the running game, the mend not judged |
+| 73 | Fixed | `tree_quality` works on all 801 kinds of trees and plants (403 before). High moves their detail twice as far out, Ultra four times | Measured for large trees |
+| 106 | Better | Small trees and bushes changed their models 15 to 45 m in front of the player, for step 91 held them back. Three sizes now, each with a setting: trees 4 times as far, small trees 4, bushes 2.5. And a model that has nothing to draw in a pass is no longer replaced by a coarser one | Not judged |
 | 75 | Better | Real buildings stand twice as far out before a plain version takes their place. It did not help the blocky tower it was made for | Measured |
 | 17 | Fixed | Hair and parts of the world vanishing for a frame in full scenes | Not judged |
 | 8 | Fixed | Objects vanishing for single frames, and a jump in brightness when the phone comes up | Not judged |
@@ -186,6 +199,8 @@ Steps 58, 67, 68, 74 and 77 give way by themselves while memory is short.
 |---|---|---|---|
 | 79 | Fixed | Drops to 4 to 20 frames in crowded places, such as the strip club. The game's room for material settings (18 MB) was full, and it searched all of it again and again. Now it is 64 MB, and running full does no more damage. In a close-up 19.5 MB were in use, at a steady 34 frames | Confirmed by day; a full night is still to be seen |
 | 33 | Fixed | Explosions that could hang the graphics card, saves lost while another program reads the file, and three known crashes | Not judged |
+| 103 | Fixed | Without a frame-rate limit the game's scripts were told 1,000 frames a second; 60 now. A limit that is set is told as it is | Tested, which scripts ask is not known |
+| 104 | Better | Raw reflections ask Windows about the game's memory once for each stretch, not before every read | Tested, the gain is not measured |
 | 63 | Better | Less work for the processor: data still in use is no longer thrown away and made again | Not judged |
 | 31 | Better | Frame generation no longer holds up the game's next frame. The price: two or three frames a minute reach the screen late | In use, a known trade |
 
@@ -241,6 +256,7 @@ Since step 81 they are in the program: choose the preset **It's Over (High End P
 | 28 December 2026 | 80 to 84 | Shadows for lights from 2.5 m reach, UI brightness, LMB Smoove with its launcher, film grain, updates of its own (1.0.0) |
 | 28 December 2026 | 85 to 95 | Trees and bushes in the water, strip lights on boats and cars, room for plants and objects, textures at the right level, houses with strings of lights, RCAS (1.0.1) |
 | 29 December 2026 | 96 to 101 | Glass towers and rooms that flash, white roads in reflections, data of glass and water (1.0.2) |
+| 30 December 2026 | 102 to 106 | Trees that vanish while driving, detail of small trees and bushes, two more levels of bounced light, the frame rate scripts hear, less work for raw reflections (source only) |
 
 Step 10 is documentation only.
 
@@ -252,8 +268,9 @@ Much of this was found or written by others and brought together here. LMB itsel
 |---|---|
 | crsN, Nightlight Fix | 1 |
 | lmb-sun-shadow-fix | 2, 3, 12 |
-| Fidelity and Fidelity on Hustler | 4, 6, 51, 56, 66; the reflection program that 101 changes; the way for 8, 57 and 65; in 81 the settings nothing reads, and the model for the launcher's layout |
-| Beer 0.15.5 | in 81 some measured costs |
+| Fidelity and Fidelity on Hustler | 4, 6, 51, 56, 66; the two levels of 102; the reflection program that 101 changes; the way for 8, 57 and 65; in 81 the settings nothing reads, and the model for the launcher's layout |
+| Beer 0.15.5 and 0.15.6 | 104; in 81 some measured costs |
+| Coroq, by way of Suspect 3.2.0 | 103 |
 | PengVIn | 8 |
 | Musa Haji, RenoDX and his LMB build | 14, 26, 27 |
 | Suspect 2.2.1 | 53, parts of 29, 33 and 58; the way for 28 to 33 |
@@ -265,5 +282,5 @@ Much of this was found or written by others and brought together here. LMB itsel
 | manupa14 | 32 |
 | Beer 0.15.5 | 52, 54, 55, 59 to 64 |
 | Whiskey, Coroq | 57, 65 |
-| LarpSandwich Native | 75, 76, part of 79 |
+| LarpSandwich Native | 75, 76, 105, part of 79 |
 | Ours | 5, 7, 9, 11, 15 to 18, 20, 25, 34 to 36, 43, 45, 47, 50, 58, 67 to 74, 77, 78, most of 79 |

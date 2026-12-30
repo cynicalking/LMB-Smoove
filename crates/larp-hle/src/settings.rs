@@ -317,13 +317,18 @@ fn clamp_gi_ultra(
     gi_ultra_requested: bool,
     q3_ready: bool,
 ) -> Option<f64> {
-    if !(gi_ultra_requested && q3_ready) && written.or(title).is_some_and(|v| v >= 3.0) {
+    let above_high = written.or(title).is_some_and(|v| v > 2.0);
+    if above_high && gi_ultra_requested && q3_ready {
+        // (The title has no level between its last two: `higher` is the last one with other probes, `rtultra`'s `q3_probes`.)
+        return written.map(|_| 3.0);
+    }
+    if above_high {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             if gi_ultra_requested {
                 println!("settings       Ultra GI held at High because the Q3 safety guards are unavailable");
             } else {
-                println!("settings       Ultra GI held at High (enable Ultra Ray-Traced GI and restart to use it)");
+                println!("settings       bounced light held at High until the next start (Higher and Ultra are set up as the game starts)");
             }
         });
         return Some(2.0);
@@ -2667,6 +2672,13 @@ mod tests {
         assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
         // Opting in permits Ultra GI only after the guards have been installed.
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, true), Some(3.0));
+        // `higher` is the title's highest level with other probes; without what goes with that it is High, and no field gets 2.5.
+        let higher = larp_game::settings::GI_HIGHER;
+        assert_eq!(clamp_gi_ultra(Some(higher), Some(2.0), true, true), Some(3.0));
+        for (asked, ready) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(clamp_gi_ultra(Some(higher), Some(2.0), asked, ready), Some(2.0));
+        }
+        assert_eq!([0.0, 1.0, 2.0].map(|v| clamp_gi_ultra(Some(v), Some(2.0), true, true)), [Some(0.0), Some(1.0), Some(2.0)], "a lower level stays with the switch on");
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, false), Some(2.0));
         assert_eq!(clamp_gi_ultra(None, Some(3.0), true, false), Some(2.0));
     }

@@ -86,6 +86,9 @@ pub(crate) struct Heap {
     /// 3); slots written before wait in `pending`.
     pending: std::sync::Mutex<Vec<u32>>,
     host: std::sync::OnceLock<Option<Box<host::HostHeap>>>,
+    /// The part of the title's own memory Windows called readable ([`Heap::readable`]): the first byte in the high
+    /// half, the end in the low half, both from `start`. 0: not asked yet.
+    readable: std::sync::atomic::AtomicU64,
 }
 
 unsafe impl Send for Heap {}
@@ -110,7 +113,7 @@ const _: () = {
         std::mem::offset_of!(Heap, host)
             >= std::mem::offset_of!(Heap, memory) + std::mem::size_of::<Option<Memory>>()
     );
-    assert!(std::mem::size_of::<Heap>() == 128);
+    assert!(std::mem::size_of::<Heap>() == 136);
 };
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -191,6 +194,42 @@ impl Heap {
         self.memory.is_some()
     }
 
+    /// Whether the 16 bytes at `handle`, a slot between this heap's `start` and `end`, may be read in place: our own
+    /// memory, or a part of the title's that Windows called committed, readable and not guarded. Windows is asked once
+    /// for each such part, not for each slot: the question (`VirtualQuery`) walks the whole area, and one before every
+    /// read took 7.5 % of the processor time of a city run with raw reflections in Beer (27 Dec 2026), whose mend this is. The read itself still
+    /// gives up cleanly on a page that is gone since.
+    pub(crate) fn readable(&self, handle: u64, (start, end): (u64, u64)) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.owns_memory() {
+            return true;
+        }
+        let Some(at) = handle.checked_sub(start).filter(|_| handle.checked_add(16).is_some_and(|to| to <= end)) else {
+            return false;
+        };
+        let known = self.readable.load(Relaxed);
+        let (from, to) = (known >> 32, known & u64::from(u32::MAX));
+        if from <= at && at + 16 <= to {
+            return true;
+        }
+        // Windows tells of the pages from the asked one on, so the first question is about the heap's first slot.
+        let part = |of: u64| {
+            let (low, high) = crate::safecopy::readable_region(of as usize)?;
+            let (low, high) = ((low as u64).max(start) - start, (high as u64).min(end) - start);
+            (low <= at && at + 16 <= high).then_some((low, high))
+        };
+        let whole = if known == 0 { part(start) } else { None };
+        let Some((low, high)) = whole.or_else(|| part(handle)) else {
+            return false;
+        };
+        // Joined with the part known before where the two touch.
+        let (low, high) = if known != 0 && low <= to && from <= high { (low.min(from), high.max(to)) } else { (low, high) };
+        if high <= u64::from(u32::MAX) {
+            self.readable.store(low << 32 | high, Relaxed);
+        }
+        true
+    }
+
     pub(crate) fn checked_view_bounds(&self) -> Option<(u64, u64)> {
         if self.desc.kind != VIEWS_KIND || (self.desc.flags & SHADER_VISIBLE) == 0 || self.start == 0 {
             return None;
@@ -215,7 +254,7 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 pub(crate) fn test_view_heap_with_count(count: u32) -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), pending: Default::default(), readable: Default::default() })
 }
 
 #[cfg(test)]
@@ -250,7 +289,7 @@ impl Drop for Registered {
 pub(crate) fn test_sampler_heap(start: u64, count: u32) -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: SAMPLERS, count, flags: SHADER_VISIBLE, nodes: 0 },
-        start, memory: None, host: Default::default(), pending: Default::default() })
+        start, memory: None, host: Default::default(), pending: Default::default(), readable: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -1007,6 +1046,56 @@ mod shader_heap_tests {
         heap.start = memory.address();
         heap.memory = Some(memory);
         heap
+    }
+
+    #[test]
+    fn a_placed_heap_asks_once_and_leaves_the_titles_guard_alone() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const PAGE: u64 = 4096;
+        // SAFETY: four pages of our own; freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let start = at as u64;
+        let protect = |page: u64, how: u32| {
+            let mut old = 0;
+            // SAFETY: one of the four pages.
+            assert_ne!(unsafe { VirtualProtect((start + page * PAGE) as *const _, PAGE as usize, how, &mut old) }, 0);
+        };
+        let guarded = |page: u64| {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: `info` is ours; the page is only described.
+            unsafe { VirtualQuery((start + page * PAGE) as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            info.Protect & PAGE_GUARD != 0
+        };
+        protect(2, PAGE_READWRITE | PAGE_GUARD);
+        let mut heap = test_view_heap_with_count(4 * PAGE as u32 / 32);
+        heap.start = start;
+        let bounds = heap.checked_view_bounds().unwrap();
+        assert_eq!(bounds, (start, start + 4 * PAGE));
+        let known = |heap: &Heap| (heap.readable.load(Relaxed) >> 32, heap.readable.load(Relaxed) & u64::from(u32::MAX));
+
+        assert!(heap.readable(start + PAGE + 32, bounds));
+        assert_eq!(known(&heap), (0, 2 * PAGE), "one question for all in front of the guard");
+        assert!(!heap.readable(start + 2 * PAGE, bounds));
+        assert!(guarded(2), "the title's guard is not used up");
+        assert!(heap.readable(start + 3 * PAGE, bounds));
+        assert_eq!(known(&heap), (3 * PAGE, 4 * PAGE));
+        protect(2, PAGE_READWRITE);
+        assert!(heap.readable(start + 2 * PAGE + 64, bounds));
+        assert_eq!(known(&heap), (2 * PAGE, 4 * PAGE));
+        for outside in [start - 16, start + 4 * PAGE, start + 4 * PAGE - 8] {
+            assert!(!heap.readable(outside, bounds));
+        }
+        let own = heap_in_memory(4);
+        assert!(own.readable(own.start, own.checked_view_bounds().unwrap()));
+        assert_eq!(known(&own), (0, 0), "our own memory is not asked about");
+        heap.start = 0;
+        // SAFETY: the pages from above.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
     }
 
     #[test]
@@ -3458,6 +3547,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// [`crate::host::read_into`] of the 12-byte header with the same [`Stripe`] sequence check
 /// as [`read_record`] so optional lookups into placed heaps can neither fault on unmapped
 /// pages nor tear across a concurrent descriptor write (P1-RR3).
+/// `own_memory`: memory read without asking Windows about it first, our own or a part [`Heap::readable`] knows.
 pub(crate) fn view_safe(handle: u64, own_memory: bool) -> Option<View> {
     use std::sync::atomic::{Ordering, fence};
     if handle == 0 || !handle.is_multiple_of(16) {
@@ -3986,6 +4076,7 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        readable: Default::default(),
     });
     let range = start.checked_add(size).filter(|_| visible);
     if let Some(end) = range {

@@ -136,6 +136,13 @@ const QUALITY_BVH: &[Choice] = &[
     c("ultra", 3.0),
     c("ultra+", 4.0),
 ];
+const QUALITY_GI: &[Choice] = &[
+    c("low", 0.0),
+    c("medium", 1.0),
+    c("high", 2.0),
+    c("higher", 2.5),
+    c("ultra", 3.0),
+];
 const INHERITED_QUALITY: Kind = Kind::Enum(&[
     c("default", -1.0),
     c("low", 0.0),
@@ -334,7 +341,9 @@ registry! {
     // the start (`larp_hle::settings::lmb_config`, `build_startup_plan`), `[overrides]` before it.
     PreLaunch / Standard / LauncherOnly {
         TreeReach, "smoove", "tree_reach", "3D tree distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3", "4"), "2.5", Engine("LARP_TREE_REACH");
-        TreeDetail, "smoove", "tree_detail", "Tree and plant detail", Restart, Quality, choices!("0", "1.5", "2", "3", "4", "6", "8"), "4", Engine("LARP_TREE_DETAIL");
+        TreeDetail, "smoove", "tree_detail", "Tree detail distance", Restart, Quality, choices!("0", "1.5", "2", "3", "4", "6", "8"), "4", Engine("LARP_TREE_DETAIL");
+        SmallTreeDetail, "smoove", "small_tree_detail", "Small tree detail distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3", "4", "6", "8"), "4", Engine("LARP_SMALL_TREE_DETAIL");
+        PlantDetail, "smoove", "plant_detail", "Bush and plant detail distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3", "4", "6", "8"), "2.5", Engine("LARP_PLANT_DETAIL");
         RealHouses, "smoove", "real_houses", "Real building distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3"), "2", Engine("LARP_REAL_HOUSES");
         TexturesFiner, "smoove", "textures_finer", "Fine texture distance", Restart, Quality, choices!("1", "1.5", "2", "2.5", "3", "4"), "2.5", Engine("LARP_TEXTURES_FINER");
         TextureAsk, "smoove", "texture_ask", "Road and wall texture range", Restart, Quality, choices!("0", "60", "100", "150", "300", "600", "1000"), "300", Engine("LARP_TEXTURE_ASK");
@@ -403,7 +412,7 @@ const fn raw(
 pub const RAW_BLOCK_REGISTRY: &[RawBlockDef] = &[
     raw("ambient_lighting_quality", "Ambient lighting quality", 0x494, I32, QUALITY),
     raw("desired_fps", "Desired frame rate", 0x49c, U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)]),
-    raw("global_illumination_quality", "Global illumination quality", 0x4a8, I32, QUALITY),
+    raw("global_illumination_quality", "Global illumination quality", 0x4a8, I32, QUALITY_GI),
     raw("graphics_quality_preset", "Graphics quality preset", 0x4ac, F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)]),
     raw("lighting_quality", "Lighting quality", 0x4b4, I32, QUALITY),
     raw("mirror_quality", "Mirror quality", 0x4bc, I32, QUALITY),

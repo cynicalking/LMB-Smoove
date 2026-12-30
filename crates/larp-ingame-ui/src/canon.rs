@@ -95,7 +95,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::WaterDisturberOrder => Some(&Canon { section: "graphics", key: "water_disturber_order", tokens: &["off", "on"] }),
         SettingId::RawAmbientLightingQuality => Some(&Canon { section: "raw_block", key: "ambient_lighting_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
         SettingId::RawDesiredFps => Some(&Canon { section: "raw_block", key: "desired_fps", tokens: &["", "30", "40", "60"] }),
-        SettingId::RawGlobalIlluminationQuality => Some(&Canon { section: "raw_block", key: "global_illumination_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
+        SettingId::RawGlobalIlluminationQuality => Some(&Canon { section: "raw_block", key: "global_illumination_quality", tokens: &["", "low", "medium", "high", "higher", "ultra"] }),
         SettingId::RawGraphicsQualityPreset => Some(&Canon { section: "raw_block", key: "graphics_quality_preset", tokens: &["", "0", "1", "2", "3"] }),
         SettingId::RawLightingQuality => Some(&Canon { section: "raw_block", key: "lighting_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
         SettingId::RawMirrorQuality => Some(&Canon { section: "raw_block", key: "mirror_quality", tokens: &["", "low", "medium", "high", "ultra"] }),

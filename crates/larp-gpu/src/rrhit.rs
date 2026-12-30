@@ -354,6 +354,18 @@ pub(crate) fn top_light() -> bool {
     TOP_LIGHT.load(Relaxed)
 }
 
+static PROBE_SPACING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Says how many pixels the bounced light's screen probes stand apart at the level in use, 0 if that is not known
+/// (`crate::indirect::split_parts`).
+pub fn set_probe_spacing(pixels: u32) {
+    PROBE_SPACING.store(pixels, Relaxed);
+}
+
+pub(crate) fn probe_spacing() -> u32 {
+    PROBE_SPACING.load(Relaxed)
+}
+
 /// Whether the title's stochastic reflections were last published as running at full render resolution.
 pub fn full_res_reflections() -> bool {
     FULL_RES_REFL.load(Relaxed)

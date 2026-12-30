@@ -201,8 +201,8 @@ pub const GUIDE: &[Guide] = &[
         .partly("A strength from 0 to 1; 2 and 3 are the same as 1"),
 
     // ---------------------------------------------------------------- Light and reflections
-    g(Lighting, "Bounced light", "global_illumination_quality", "Light that comes back from surfaces", "The biggest part of the lighting, in shade and indoors. The PS5 Pro has High, the other consoles Medium. Ultra needs the switch below.", [3, 0, 1]),
-    g(Lighting, "Bounced light", "rt_gi_ultra", "Lets bounced light go up to Ultra", "Finer bounced light in corners and indoors. Costly; for the fastest cards.", [3, 0, 2]),
+    g(Lighting, "Bounced light", "global_illumination_quality", "Light that comes back from surfaces", "The biggest part of the lighting, in shade and indoors. The PS5 Pro has High, the other consoles Medium. Higher has four times High's light probes, Ultra sixteen times: finer light in corners and under things, for the fastest cards.", [3, 0, 2]),
+    g(Lighting, "Bounced light", "rt_gi_ultra", "Old switch for Ultra", "Not needed any more: Higher and Ultra above bring it along.", [0, 0, 0]),
     g(Lighting, "Bounced light", "gi_history", "How long the light is remembered", "Long is calm but leaves trails behind people, short answers at once but boils on leaves and in the shade. 0.98 lies between them. Game is the longest.", [0, 0, 0])
         .partly("Only with Ray tracing quality at Crisp or Raw"),
     g(Lighting, "Bounced light", "gi_steady", "A longer memory on like surfaces", "Calmer light on still surfaces, at the price of trails behind what moves.", [0, 0, 0]),
@@ -223,7 +223,9 @@ pub const GUIDE: &[Guide] = &[
 
     // ---------------------------------------------------------------- World detail
     g(World, "Trees and plants", "tree_reach", "Full trees before flat pictures", "How many times as far a tree is a real model before the game puts a flat picture in its place. At 1x palms turn into blobs from 70 to 140 m on. The number of real trees grows with the square: 2x is four times as many.", [2, 3, 1]),
-    g(World, "Trees and plants", "tree_detail", "How far trees and plants stay detailed", "Trees and bushes spring into full detail, with moving leaves, 10 to 20 m in front of you. This moves that point out for all 801 kinds, as many times as you choose. It sets Tree quality with it, which F10 can change while you play.", [2, 2, 1]),
+    g(World, "Trees and plants", "tree_detail", "How far trees stay detailed", "Large trees and palms, from about 6 m tall, spring into full detail, with moving leaves, 10 to 20 m in front of you. This moves that point out, as many times as you choose. It sets Tree quality with it, which F10 can change while you play.", [2, 2, 1]),
+    g(World, "Trees and plants", "small_tree_detail", "How far small trees stay detailed", "The same for small trees and palms of about 3 to 6 m, as they stand along streets. Never farther than large trees.", [2, 1, 1]),
+    g(World, "Trees and plants", "plant_detail", "How far bushes and plants stay detailed", "The same for bushes and plants under about 3 m. Raise it if bushes still change close to you; lower it first if dense green, such as the swamp, gets slow.", [2, 1, 1]),
     g(World, "Trees and plants", "tree_quality", "The engine's own tree level", "Ultra uses the distance above in full, High half of it, Medium is the game's (and the consoles'). F10 changes it while you play.", [2, 2, 0]),
     g(World, "Trees and plants", "imposter_quality", "The flat pictures of far trees", "Fineness of the flat pictures that stand in for far trees.", [1, 0, 1])
         .partly("Low and Medium are the same"),

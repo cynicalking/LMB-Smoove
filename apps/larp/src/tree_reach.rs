@@ -15,6 +15,11 @@
 //! * whoever has pictures loaded goes on by the game's own beginning (title+0x556436d): a far one shows its picture as long as its near one is not
 //!   loaded, so one that is late leaves no hole.
 //!
+//! The map writes the +0x88 of both kinds once more, out of its file, as it ties each to its far one (title+0x23d0d35, to title+0x2640e9), after they came
+//! into the world. Ours has to stay there ([`ties`]): with the file's a model faded to nothing where the game has it end, and its picture, which is held
+//! back while the model is loaded and not faded out, sprang up behind that. (Read in play on 2026-12-30: 115 of 117 groups ended some 165 m too soon, and
+//! 1,044 times in 35 s of driving one went to or from nothing with its picture held back.) `LARP_TREE_TIES=0` leaves the file's.
+//!
 //! It counts for what comes into the world from the start on. The number of trees that are models grows with the square of the factor.
 //!
 //! `LARP_TREE_REACH=1` (or `0`) leaves the game's distances; another number is how many times as far (`1` .. `4`).
@@ -22,7 +27,7 @@
 //! From LarpSandwich Native (`crates/hustler-pc/src/engine/trees.rs`, GPL-3.0-or-later), which found all of this. Left out here: the widths of the
 //! bands, the change by the size of the picture on the screen, and its own change-over of a tree and its picture (`tree_change.rs`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -35,6 +40,16 @@ const SINGLES_IN_TABLE: usize = 0x0620_8230;
 /// Notes that a group of trees has pictures, and the call of it as the group comes into the world.
 const NOTES: usize = 0x0529_1600;
 const COMES: usize = 0x0529_0A8D;
+/// Ties a thing of the map to its far one: the call for each (the thing, what the map's file has of it, the far one, whether it stays at what it has if
+/// that is less), what is called, and what that goes on to with the distance as a decimal and the thing's number among the far one's near ones.
+const TIES: (usize, [u8; 5]) = (0x023D_0D35, [0xE8, 0xD6, 0x4B, 0xD5, 0x02]);
+const TIE: usize = 0x0512_5910;
+const TIED: usize = 0x0026_4080;
+/// Of a thing in the map's file: how far it is drawn.
+const FILED: usize = 0x60;
+/// Of what a thing is made of: how far it is drawn if the file has nothing. Of a far one: the most its near ones are drawn.
+const OWN_FAR: usize = 0x3C;
+const NEAR_ONES: usize = 0x8A;
 /// The factor for where pictures begin, and the call of it by whoever has them loaded.
 const FACTOR: usize = 0x04E6_7250;
 const ASKS: usize = 0x0556_436D;
@@ -66,7 +81,10 @@ const PICTURES: u8 = 0x40;
 const WHICH: u32 = 0x3F_FFFF;
 
 /// What else has to be there: the beginnings of the functions, and that the numbers are written where they are changed.
-const KNOWN: [(usize, &[u8]); 14] = [
+const KNOWN: [(usize, &[u8]); 17] = [
+    (TIE, &[0x45, 0x84, 0xC9, 0x75, 0x0F, 0xC5, 0xFA, 0x10, 0x4A, 0x60, 0x44, 0x0F, 0xB7, 0x4A, 0x5E, 0xE9, 0x5C, 0xE7, 0x13, 0xFB]),
+    (TIED, &[0x48, 0x85, 0xC9, 0x0F, 0x84, 0x40, 0x01, 0, 0, 0x0F, 0xB7, 0x81, 0x96, 0, 0, 0]),
+    (0x0026_40E9, &[0x66, 0x44, 0x89, 0x91, 0x88, 0, 0, 0]),
     (SINGLE, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28]),
     (0x0526_FDA2, &[0x66, 0x41, 0x89, 0x8E, 0x96, 0, 0, 0]),
     (0x0526_FDAA, &[0x66, 0x41, 0x89, 0x86, 0x88, 0, 0, 0]),
@@ -96,6 +114,7 @@ type RowOf = unsafe extern "system" fn(u32) -> u32;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static REACH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static TOLD: AtomicBool = AtomicBool::new(false);
+static KEPT: AtomicBool = AtomicBool::new(false);
 
 /// How many times as far `LARP_TREE_REACH` asks for; `None` leaves the game's distances.
 fn asked(value: Option<&str>) -> Option<f32> {
@@ -202,6 +221,34 @@ unsafe extern "system" fn comes_alone(thing: *mut u8, from: At, map: At, number:
     }
 }
 
+/// How far a thing is drawn once it is tied, if that is not what the game writes: `has` is what it came into the world with, `file` what the map says,
+/// `own` what it is made of says where the map says nothing.
+fn keeps(has: u16, file: f32, own: f32, stays: bool) -> Option<u16> {
+    let game = if file > 0.0 { file } else { own };
+    let game = if stays { game.min(f32::from(has)) } else { game };
+    (game.is_finite() && f32::from(has) > game).then_some(has)
+}
+
+/// A thing of the map is tied to its far one. A near one that has a picture stays at the distance it got as it came into the world.
+unsafe extern "system" fn ties(thing: *mut u8, filed: At, far_one: *mut u8, stays: u8) {
+    let base = BASE.load(Relaxed);
+    // SAFETY: the title's function, with its own arguments: a thing of a piece of the map that is being put together, what the file has of it, and its far
+    // one or nothing. Of the far one the most of its near ones is raised as the title does it, with one locked change after another.
+    unsafe {
+        let has = if thing.is_null() || filed.is_null() || far_one.is_null() || near_one(base, thing).is_none() { None } else { Some(field::<u16>(thing, FAR)) };
+        let keep = has.and_then(|has| keeps(has, field(filed, FILED), field(field::<At>(thing, OF), OWN_FAR), stays != 0));
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut u8, At, *mut u8, u8)>(base + TIE)(thing, filed, far_one, stays);
+        if let Some(keep) = keep {
+            thing.add(FAR).cast::<u16>().write_unaligned(keep);
+            AtomicU16::from_ptr(far_one.add(NEAR_ONES).cast()).fetch_max(keep, Relaxed);
+            if !KEPT.swap(true, Relaxed) {
+                let file = field::<f32>(filed, FILED);
+                tracing::info!(file, keep, "trees: the first near one keeps its distance as the map ties it to its picture (LARP_TREE_TIES)");
+            }
+        }
+    }
+}
+
 /// Where pictures begin, for whoever has them loaded: where the game has it.
 unsafe extern "system" fn asks() -> f32 {
     // SAFETY: the title's function, which takes nothing.
@@ -246,11 +293,17 @@ pub fn install(blake3_hex: &str, base: usize, held: bool) {
     };
     // SAFETY: the image of this build is mapped at `base`; each stretch's bytes are read.
     let is = |at: usize, code: &[u8]| unsafe { std::slice::from_raw_parts((base + at) as At, code.len()) } == code;
-    let calls = [
+    let tied = !matches!(std::env::var("LARP_TREE_TIES").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"));
+    let mut calls = vec![
         (COMES, NOTES, comes as *const () as usize),
         (SINGLES, SINGLE, comes_alone as *const () as usize),
         (ASKS, FACTOR, asks as *const () as usize),
     ];
+    if tied {
+        calls.push((TIES.0, TIE, ties as *const () as usize));
+    } else {
+        tracing::warn!("trees: the map writes the game's distance over ours, and trees vanish before their pictures come (LARP_TREE_TIES=0)");
+    }
     if !held
         || !blake3_hex.eq_ignore_ascii_case(BUILD)
         || !KNOWN.iter().all(|(at, code)| is(*at, code))
@@ -346,9 +399,22 @@ mod tests {
         assert_eq!(call(COMES, NOTES), [0xE8, 0x6E, 0x0B, 0x00, 0x00]);
         assert_eq!(call(SINGLES, SINGLE), [0xE8, 0x15, 0x1F, 0x81, 0x04]);
         assert_eq!(call(ASKS, FACTOR), [0xE8, 0xDE, 0x2E, 0x90, 0xFF]);
+        assert_eq!(call(TIES.0, TIE), TIES.1);
         // What `tree_quality.rs` leaves there reads the title's constant 1.0.
         assert_eq!(begins_by(BEGINS.0, 0x05FC_6ED8), Some(BEGINS.1));
         assert_eq!(begins_by(0x1_4000_0000, 0x3_4000_0000), None);
+    }
+
+    #[test]
+    fn what_is_farther_than_the_maps_file_stays() {
+        // A palm that came with 253 m and that the file has at 100; as far as the file, or nearer: the game's own.
+        assert_eq!(keeps(253, 100.0, 50.0, false), Some(253));
+        assert_eq!((keeps(100, 100.0, 50.0, false), keeps(90, 100.0, 50.0, false)), (None, None));
+        // The file says nothing: what it is made of does.
+        assert_eq!((keeps(253, 0.0, 100.0, false), keeps(253, -1.0, 300.0, false)), (Some(253), None));
+        // One that stays at what it has if that is less loses nothing by the game's own way unless the file is less.
+        assert_eq!((keeps(253, 100.0, 50.0, true), keeps(253, 400.0, 50.0, true)), (Some(253), None));
+        assert_eq!(keeps(253, f32::NAN, f32::NAN, false), None);
     }
 
     /// A thing, what it is made of, and an image with the table of what has pictures and a function that finds a row.
@@ -365,6 +431,51 @@ mod tests {
         let at = of.as_ptr() as usize;
         thing[OF..][..8].copy_from_slice(&at.to_le_bytes());
         (thing, of, row)
+    }
+
+    /// The title's own code that ties (title+0x5125910), with one behind it that writes the distance down as title+0x264080 does.
+    #[cfg(windows)]
+    #[test]
+    fn a_tree_keeps_its_distance_through_the_titles_own_tying() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        const SIZE: usize = 0x768_0000;
+        // SAFETY: memory of our own, given back at the end; everything is written inside it and only what is written there runs.
+        unsafe {
+            let image = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(image, 0);
+            let write = |at: usize, bytes: &[u8]| {
+                assert!(!VirtualAlloc((image + at) as *const _, bytes.len(), MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (image + at) as *mut u8, bytes.len());
+            };
+            let title = KNOWN.iter().find(|(at, _)| *at == TIE).unwrap().1;
+            // movzx eax, word [rcx+88h]; vmovss xmm1, [rdx+60h]; vcvtsi2ss xmm0, xmm0, eax; vminss xmm1, xmm1, xmm0; jmp back
+            let less = [0x0F, 0xB7, 0x81, 0x88, 0, 0, 0, 0xC5, 0xFA, 0x10, 0x4A, 0x60, 0xC5, 0xFA, 0x2A, 0xC0, 0xC5, 0xF2, 0x5D, 0xC8, 0xEB, 0xE0];
+            write(TIE, &[title, &less[..]].concat());
+            write(TIED, &[0xC5, 0xFA, 0x2C, 0xC1, 0x66, 0x89, 0x81, 0x88, 0, 0, 0, 0xC3]); // vcvttss2si eax, xmm1; mov [rcx+88h], ax; ret
+            write(ROW_OF, &[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+            let (mut thing, of, row) = world(0, 5);
+            write(ROWS, &1u32.to_le_bytes());
+            write(FIRST, &(row.as_ptr() as usize).to_le_bytes());
+            write(GROUPS, &1u32.to_le_bytes());
+            BASE.store(image, Relaxed);
+            let (mut filed, mut far_one) = (vec![0u8; 0x80], vec![0u8; 0x100]);
+            let mut tie = |has: u16, file: f32, level: u16, stays: u8, with_far_one: bool| {
+                thing[FAR..][..2].copy_from_slice(&has.to_le_bytes());
+                thing[LEVEL..][..2].copy_from_slice(&(0xAB0 | level).to_le_bytes());
+                filed[FILED..][..4].copy_from_slice(&file.to_le_bytes());
+                far_one[NEAR_ONES..][..2].copy_from_slice(&100u16.to_le_bytes());
+                let far = if with_far_one { far_one.as_mut_ptr() } else { std::ptr::null_mut() };
+                ties(thing.as_mut_ptr(), filed.as_ptr(), far, stays);
+                (u16::from_le_bytes([thing[FAR], thing[FAR + 1]]), u16::from_le_bytes([far_one[NEAR_ONES], far_one[NEAR_ONES + 1]]))
+            };
+            assert_eq!(tie(253, 100.0, 0, 0, true), (253, 253), "a near one with a picture keeps ours, and its far one knows");
+            assert_eq!(tie(253, 100.0, 0, 1, true), (253, 253));
+            assert_eq!(tie(80, 100.0, 0, 0, true), (100, 100), "the file is farther: the title's own");
+            assert_eq!(tie(253, 100.0, 2, 0, true), (100, 100), "no near one: the title's own");
+            assert_eq!(tie(253, 100.0, 0, 0, false), (100, 100), "nothing to be tied to");
+            drop((of, row));
+            VirtualFree(image as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

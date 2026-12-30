@@ -52,8 +52,9 @@ cbuffer Record : register(b0) {
     uint records;
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // written as records of at most 65,535 groups in x each, as many as
+    // bits 16 to 23 say. Bit 3: the check below. Bit 7: a dispatch that fits
+    // its records charges the budget nothing.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -69,7 +70,6 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -174,6 +174,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool split = (has_count & 4u) != 0;
+    uint parts = (has_count >> 16) & 255u;
+    bool free = false;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -216,14 +218,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // stays at that, so the entries past what runs lose their shadows,
         // not all past 65,535.
         if (split && g.y <= 1u && g.z <= 1u) {
-            if (given.x <= SPLIT * 65535u) {
+            if (given.x <= min(parts * 65535u, GROUPS)) {
                 g.x = given.x;
+                free = (has_count & 128u) != 0;
             } else if ((has_count & 32u) != 0 && given.x <= (1u << 24)) {
-                g.x = SPLIT * 65535u;
+                g.x = parts * 65535u;
             }
-            // Which program asked (bits 8 and up: its place in `OVER`, from 1 on) and for how many, for the log: budget
+            // Which program asked (bits 8 to 15: its place in `OVER`, from 1 on) and for how many, for the log: budget
             // words 3 and 4 have a bit for each that asked for more than one part, word 10 the most with its program.
-            uint program = has_count >> 8;
+            uint program = (has_count >> 8) & 255u;
             if (program != 0 && given.x > 65535u && given.x <= (1u << 24)) {
                 uint noted;
                 InterlockedOr(budget[3u + (program - 1u) / 32u], 1u << ((program - 1u) % 32u), noted);
@@ -234,7 +237,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        cost = free ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -358,7 +361,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
+            for (uint part = 0; part < parts; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
                 dst_args[dst_at + part * 3u] = x;
@@ -508,16 +511,18 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
+/// The parts [`bound_split`] makes of a dispatch (a [`OverKind::ProbeTrace`] has as many as it needs, [`probe_parts`]),
+/// the most groups of each, and the bytes between them.
 pub(crate) const SPLIT: u32 = 4;
+/// The most parts of any: a probe for every 8 x 8 pixels of 5120x2160.
+pub(crate) const MOST_PARTS: u32 = 20;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
+/// device-local scratch buffer ([`record_clamp_at`]): `parts`
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
@@ -529,15 +534,20 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// `hash`: the program that runs it. A lamp trace's count past what the records
 /// carry stays at that, not at [`PART`]; and what a program of [`OVER`] asked
 /// for past [`PART`] is noted for the log ([`note_asked`]).
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), hash: &str) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), hash: &str, parts: u32) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let parts = parts.clamp(1, MOST_PARTS);
+    let bytes = u64::from(parts) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    let how = OVER.binary_search_by_key(&hash, |&(h, _)| h).map_or(IN_PARTS, |at| {
-        let lamps = if OVER[at].1 == OverKind::LampTrace { HOLD_LAMPS } else { 0 };
-        IN_PARTS | lamps | (at as u32 + 1) << 8
+    let how = IN_PARTS | parts << 16 | OVER.binary_search_by_key(&hash, |&(h, _)| h).map_or(0, |at| {
+        let own = match OVER[at].1 {
+            OverKind::LampTrace => HOLD_LAMPS,
+            OverKind::ProbeTrace => FREE,
+            _ => 0,
+        };
+        own | (at as u32 + 1) << 8
     });
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, how).then_some((dst, at))
 }
@@ -560,7 +570,7 @@ pub(crate) fn note_asked(over: [u32; 2], most: u32) {
             continue;
         }
         if SAID[at].compare_exchange(said, groups, Relaxed, Relaxed).is_ok() {
-            let runs = SPLIT * PART;
+            let runs = split_parts(hash).map_or(SPLIT, |parts| parts.max(SPLIT)) * PART;
             if whose == at {
                 tracing::info!(program = hash, groups, runs, ?kind, "a dispatch of more groups than Direct3D runs in one: run in parts");
             } else {
@@ -574,6 +584,8 @@ pub(crate) fn note_asked(over: [u32; 2], most: u32) {
 const IN_PARTS: u32 = 4;
 /// With [`IN_PARTS`], a lamp trace's dispatch ([`bound_split`]).
 const HOLD_LAMPS: u32 = 32;
+/// With [`IN_PARTS`], a probe trace's dispatch: its parts bound it, and charged it would use up what the draws behind it in the list share.
+const FREE: u32 = 128;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -1608,6 +1620,10 @@ enum OverKind {
     /// Lists that pass [`PART`] only with the light on the full grid (its highest level, and any level with raw
     /// reflections): split only then, and while the level is not yet known.
     TopLight,
+    /// The rays of the bounced light's screen probes, gathered by kind: a group for each 32 of a kind and one for its last
+    /// ones, 128 rays to a probe. How many probes there are goes by their spacing ([`crate::rrhit::probe_spacing`]):
+    /// 230,400 groups at 2560x1440 with one for each 8 x 8 pixels ([`probe_parts`]).
+    ProbeTrace,
 }
 
 /// Active swap chain output size `(width << 32) | height` for Loom C53.
@@ -1642,7 +1658,9 @@ pub(crate) fn take_smart_split_stats() -> [u64; 2] {
 /// The programs whose indirect dispatches can pass [`PART`] groups in x
 /// ([`bound_split`]), paired with how their bound scales with resolution.
 /// By hash, in order. The lamp traces, the lists by pixel and those of the
-/// full grid are from Beer 0.15.5 (GPL-3.0-or-later), counted there in play.
+/// full grid are from Beer 0.15.5 (GPL-3.0-or-later), counted there in play;
+/// the probes' traces are 808squigg's finding (Fidelity), their parts after
+/// Suspect 3.1 (both GPL-3.0-or-later).
 const OVER: &[(&str, OverKind)] = &[
     ("002e93a6cc2aa355", OverKind::LampTrace),          // TraceShadowRays_Half: by content
     ("03e3e26783a5799b", OverKind::TopLight),
@@ -1658,8 +1676,10 @@ const OVER: &[(&str, OverKind)] = &[
     ("27eda70a9b51b1b7", OverKind::PerPixels),
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("2fe078146e7045ff", OverKind::PerPixels),
+    ("306e8053bb5c7b83", OverKind::ProbeTrace),         // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
     ("34992f2b65a789a5", OverKind::Tile16x16x4),        // TemporalResolve1_Alpha: 4 * ceil(W/16) * ceil(H/16)
     ("3592426e3e9142d8", OverKind::PerPixels),
+    ("3adb6fc86da11a5b", OverKind::ProbeTrace),         // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
     ("4031c6c05fa7ec48", OverKind::TopLight),
     ("4a1a6cda9de2974b", OverKind::PerPixels),
     ("4e816e1ef600ddcf", OverKind::LampTrace),          // TraceShadowRays_Fullres: by content
@@ -1671,6 +1691,7 @@ const OVER: &[(&str, OverKind)] = &[
     ("731a39171b568298", OverKind::ByContent),
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
     ("96ccb14ef981fd85", OverKind::LampTrace),          // TraceShadowRays_Eighth: by content
+    ("9ac4b1d124bf5473", OverKind::ProbeTrace),         // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
     ("cad2edef5ecea3ba", OverKind::Tile8x8),            // Transmission: 129,600 at 2160p
@@ -1679,7 +1700,7 @@ const OVER: &[(&str, OverKind)] = &[
     ("dbdbf36298727135", OverKind::LampTrace),          // TraceShadowRays_FullAdaptive: by content
     ("dd411d22d78b3625", OverKind::TopLight),
     ("e4a9f58e3acfcf7b", OverKind::Tile8x8),            // ProjDecalResolve_Scalarized
-    ("f22a76fcb967ee59", OverKind::TopLight),
+    ("f22a76fcb967ee59", OverKind::ProbeTrace),         // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
     ("f41afb810c1e29c6", OverKind::TopLight),          // GenerateShaderBins_Tiled: reflection hits by material
     ("ff6fdf23ce0b9048", OverKind::TopLight),
 ];
@@ -1691,7 +1712,7 @@ fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
         return SPLIT;
     }
     let max_groups: u128 = match kind {
-        OverKind::ByContent | OverKind::TopLight | OverKind::LampTrace => return SPLIT,
+        OverKind::ByContent | OverKind::TopLight | OverKind::LampTrace | OverKind::ProbeTrace => return SPLIT,
         OverKind::PerPixels => u128::from(width) * u128::from(height) / 41 + 1,
         OverKind::Tile8x8 => u128::from(width.div_ceil(8)) * u128::from(height.div_ceil(8)),
         OverKind::Tile16x16x4 => u128::from(width.div_ceil(16)) * u128::from(height.div_ceil(16)) * 4,
@@ -1712,6 +1733,16 @@ fn gated_parts(kind: OverKind, size: (u32, u32), top_light: bool) -> Option<u32>
     }
 }
 
+/// The parts of a trace of screen probes that stand `spacing` pixels apart (0: not known, then 8) in a picture of this size
+/// (0: 3840x2160): room for every ray of every probe, and for as many groups again for the last ones of the kinds. `None`: one
+/// dispatch holds them.
+fn probe_parts((width, height): (u32, u32), spacing: u32) -> Option<u32> {
+    let (width, height) = if width == 0 || height == 0 { (3840, 2160) } else { (width, height) };
+    let apart = if spacing == 0 { 8 } else { spacing.max(8) };
+    let groups = u64::from(width.div_ceil(apart)) * u64::from(height.div_ceil(apart)) * 2 * 128 / 32;
+    Some(groups.div_ceil(u64::from(PART)).min(u64::from(MOST_PARTS)) as u32).filter(|&parts| parts > 1)
+}
+
 /// Loom C53 (`LARP_SMART_SPLIT`): how many split parts `hash` needs at the
 /// active output resolution. `None` means `groups <= PART` is guaranteed so
 /// the clamp compute dispatch, clamp barrier, and extra `ExecuteIndirect`
@@ -1722,6 +1753,12 @@ pub(crate) fn split_parts(hash: &str) -> Option<u32> {
     let output_size = ((packed >> 32) as u32, packed as u32);
     if matches!(OVER[idx].1, OverKind::PerPixels | OverKind::TopLight | OverKind::LampTrace) && !crate::perf_flags::split_more() {
         return None;
+    }
+    if OVER[idx].1 == OverKind::ProbeTrace {
+        let size = resolve_smart_split_dims(output_size, crate::dlss::live_sizes(), true);
+        let parts = probe_parts(size, crate::rrhit::probe_spacing());
+        // (This one Beer has seen past the limit with raw reflections, whatever the probes: as before.)
+        return if hash == "f22a76fcb967ee59" && crate::rrhit::top_light() { Some(parts.map_or(SPLIT, |n| n.max(SPLIT))) } else { parts };
     }
     if matches!(OVER[idx].1, OverKind::PerPixels | OverKind::TopLight) {
         let size = resolve_smart_split_dims(output_size, crate::dlss::live_sizes(), true);
@@ -2068,7 +2105,7 @@ mod tests {
     #[test]
     fn eighteen_programs_split_only_where_their_lists_can_pass_the_group_limit() {
         let count = |kind| OVER.iter().filter(|(_, k)| *k == kind).count();
-        assert_eq!((count(OverKind::PerPixels), count(OverKind::TopLight)), (6, 12));
+        assert_eq!((count(OverKind::PerPixels), count(OverKind::TopLight), count(OverKind::ProbeTrace)), (6, 11, 4));
         // 1440p at Quality (about 1706x960 drawn) and native 1080p: the plain dispatch.
         for size in [(1706, 960), (1920, 1080)] {
             assert_eq!(gated_parts(OverKind::PerPixels, size, true), None, "{size:?}");
@@ -2082,6 +2119,75 @@ mod tests {
         assert_eq!(gated_parts(OverKind::TopLight, (3840, 2160), false), Some(4));
         // The full grid (or no level read yet): split at any size.
         assert_eq!(gated_parts(OverKind::TopLight, (1706, 960), true), Some(SPLIT));
+    }
+
+    /// After Fidelity's `gi_probe_traces_split_for_every_probe_at_8_pixels` and Suspect's.
+    #[test]
+    fn probe_traces_have_parts_for_every_ray_at_each_spacing() {
+        for hash in ["306e8053bb5c7b83", "3adb6fc86da11a5b", "9ac4b1d124bf5473", "f22a76fcb967ee59"] {
+            assert_eq!(OVER.binary_search_by_key(&hash, |&(h, _)| h).map(|at| OVER[at].1), Ok(OverKind::ProbeTrace), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+        // High's probes, 32 pixels apart: the plain dispatch, as before.
+        for size in [(1920, 1080), (2224, 1248), (2560, 1440), (3840, 2160)] {
+            assert_eq!(probe_parts(size, 32), None, "{size:?}");
+        }
+        for (size, spacing, parts) in [
+            ((2224, 1248), 16, 2), ((2560, 1440), 16, 2), ((3840, 2160), 16, 4),
+            ((2224, 1248), 8, 6), ((2560, 1440), 8, 8), ((3440, 1440), 8, 10), ((3840, 2160), 8, 16), ((5120, 2160), 8, MOST_PARTS),
+        ] {
+            assert_eq!(probe_parts(size, spacing), Some(parts), "{size:?} {spacing}");
+            // Every ray in the fullest case, a group for 32.
+            assert!(size.0.div_ceil(spacing) * size.1.div_ceil(spacing) * 4 <= parts * PART, "{size:?} {spacing}");
+        }
+        assert_eq!(probe_parts((0, 0), 0), Some(16), "nothing known yet: the most of 3840x2160");
+        // Four parts, all there were, are too few already at 3440x1440.
+        assert!(3440 / 8 * (1440 / 8) * 4 > SPLIT * PART);
+    }
+
+    /// The records the clamp makes on the card of one dispatch.
+    fn records_of(host: &'static crate::host::Host, src: &ID3D12Resource, hash: &str, parts: u32) -> Vec<[u32; 3]> {
+        let list = host.new_list().expect("list");
+        let (dst, at) = bound_split(&list, (src, 0), hash, parts).expect("clamp");
+        list.mark_work();
+        list.close();
+        host.execute(&[&list]);
+        let bytes = u64::from(parts) * PART_BYTES;
+        let rb = host.read_back_buffer(crate::hostmem::Pool::ReadBack, bytes.max(256)).expect("readback");
+        let copy = host.new_list().expect("copy list");
+        copy.mark_work();
+        // SAFETY: an open list and live buffers; the map is read within its size.
+        let words = unsafe {
+            copy.list.CopyBufferRegion(&rb, 0, &dst, at, bytes);
+            copy.close();
+            host.execute(&[&copy]);
+            let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).expect("map");
+            let words = std::slice::from_raw_parts(p.cast::<u32>(), bytes as usize / 4).to_vec();
+            rb.Unmap(0, None);
+            words
+        };
+        copy.release();
+        list.release();
+        words.chunks(3).map(|r| [r[0], r[1], r[2]]).collect()
+    }
+
+    /// The clamp on the card with as many records as a probe trace asks for: every group is in one of them, in order.
+    #[test]
+    fn a_probe_trace_runs_whole_in_its_parts() {
+        let Some(host) = host() else {
+            return;
+        };
+        let trace = "9ac4b1d124bf5473";
+        for (given, parts, run) in [(230_400u32, 8, 230_400), (518_400, 16, 518_400), (65_535, 8, 65_535), (0, 8, 0), (1_000_000, 8, PART), (u32::MAX, 16, PART)] {
+            let (src, ptr) = host.upload_buffer(crate::hostmem::Pool::Copies, 256).expect("upload buffer");
+            // SAFETY: 256 bytes of our own mapped buffer.
+            unsafe { std::ptr::copy_nonoverlapping([given, 1u32, 1].as_ptr().cast::<u8>(), ptr, 12) };
+            let got = records_of(host, &src, trace, parts);
+            let want: Vec<u32> = (0..parts).map(|i| run.saturating_sub(i * PART).min(PART)).collect();
+            assert_eq!(got.iter().map(|r| r[0]).collect::<Vec<_>>(), want, "{given} in {parts}");
+            assert!(got.iter().all(|r| r[1..] == [1, 1]), "{given} in {parts}");
+        }
     }
 
     /// The clamp on the card: a lamp trace's count just under, at and past what the records carry; and the same far count of another program, which stays at one part.
@@ -2106,7 +2212,7 @@ mod tests {
             // SAFETY: 256 bytes of our own mapped buffer.
             unsafe { std::ptr::copy_nonoverlapping([given, 1u32, 1].as_ptr().cast::<u8>(), ptr, 12) };
             let list = host.new_list().expect("list");
-            let (dst, at) = bound_split(&list, (&src, 0), if lamps { "559d9f0184e15fe3" } else { "0f303afc7d91c03a" }).expect("clamp");
+            let (dst, at) = bound_split(&list, (&src, 0), if lamps { "559d9f0184e15fe3" } else { "0f303afc7d91c03a" }, SPLIT).expect("clamp");
             list.mark_work();
             list.close();
             host.execute(&[&list]);

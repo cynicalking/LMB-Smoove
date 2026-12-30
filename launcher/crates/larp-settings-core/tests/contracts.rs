@@ -2034,7 +2034,7 @@ fn every_setting_has_one_explanation_and_the_unread_ones_say_so() {
 #[test]
 fn what_the_build_adds_is_a_switch_of_the_engine_each() {
     let ours: Vec<_> = REGISTRY.iter().filter(|def| def.section == "smoove").collect();
-    assert_eq!(ours.len(), 26);
+    assert_eq!(ours.len(), 28);
     for def in ours {
         assert!(matches!(def.backend, Backend::Engine(var) if var.starts_with("LARP_")), "{}", def.key);
         assert_eq!(def.surface, Surface::LauncherOnly, "{}", def.key);

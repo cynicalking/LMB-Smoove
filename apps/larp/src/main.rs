@@ -61,6 +61,7 @@ mod vehlock;
 mod water_glass;
 mod weather;
 mod window_fade;
+mod script_rate;
 mod ziplogs;
 
 use std::path::PathBuf;

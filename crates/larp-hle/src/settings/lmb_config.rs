@@ -1974,6 +1974,15 @@ pub const LOW_MEMORY_VARS: [(&str, &str); 7] = [
     ("LARP_WC_KEEP", "16"),
 ];
 
+/// How many pixels apart the probes of a bounced light above High are (`LARP_RT_Q3_PROBES`).
+fn probes_above_high(level: &str) -> Option<&'static str> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "higher" | "2.5" => Some("16"),
+        "ultra" | "3" | "3.0" => Some("8"),
+        _ => None,
+    }
+}
+
 /// One change startup makes to the process environment, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartupEnv {
@@ -2312,8 +2321,13 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     if let Some(mode) = doc.get_str("graphics", "sharpen_mode").as_deref().and_then(sharpen_mode_choice) {
         push("LARP_SHARPEN_MODE", mode.to_owned());
     }
-    if doc.get_bool("graphics", "rt_gi_ultra").unwrap_or(false) {
+    // The bounced light above High: the level itself asks for it, and says how far apart its probes are.
+    let bounced = ["raw_block", "graphics.game"].iter().find_map(|section| doc.get(section, "global_illumination_quality")).and_then(|level| toml_to_engine_game_value("global_illumination_quality", level)).and_then(|level| probes_above_high(&level));
+    if bounced.is_some() || doc.get_bool("graphics", "rt_gi_ultra").unwrap_or(false) {
         push("LARP_RT_GI_ULTRA", "1".to_owned());
+    }
+    if let Some(apart) = bounced {
+        push("LARP_RT_Q3_PROBES", apart.to_owned());
     }
     if let Some(dof) = doc.get_bool("graphics", "depth_of_field") {
         push("LARP_DOF", if dof { "1" } else { "0" }.to_owned());
@@ -3089,6 +3103,35 @@ vignette = true
         assert_eq!((set.get("LARP_RR_LAMPS"), set.get("LARP_REAL_HOUSES")), (None, None));
         let set = vars("[smoove]\ntree_reach = \"2.5\"\n[overrides]\nLARP_TREE_REACH = \"1\"\n");
         assert_eq!(set.get("LARP_TREE_REACH").map(String::as_str), Some("1"));
+    }
+
+    /// Fidelity's two levels above High need no second switch, High and below set nothing, and an override wins.
+    #[test]
+    fn higher_and_ultra_bounced_light_bring_their_probes() {
+        let vars = |toml: &str| {
+            build_startup_plan(&LmbDocument::parse(toml), false)
+                .resolve(|_| false)
+                .into_iter()
+                .filter_map(|change| match change {
+                    StartupEnv::Override(k, v) => Some((k, v)),
+                    StartupEnv::Menu(k, v) => Some((k.to_owned(), v)),
+                    StartupEnv::Unset(_) => None,
+                })
+                .collect::<HashMap<String, String>>()
+        };
+        let of = |set: &HashMap<String, String>| ["LARP_RT_GI_ULTRA", "LARP_RT_Q3_PROBES"].map(|k| set.get(k).cloned());
+        let some = |a: &str, b: &str| [Some(a.to_owned()), Some(b.to_owned())];
+        for (level, probes) in [("higher", "16"), ("Higher", "16"), ("ultra", "8"), ("3", "8")] {
+            for off in ["", "[graphics]\nrt_gi_ultra = false\n"] {
+                assert_eq!(of(&vars(&format!("{off}[raw_block]\nglobal_illumination_quality = \"{level}\"\n"))), some("1", probes), "{level}");
+            }
+        }
+        for level in ["low", "medium", "high", ""] {
+            assert_eq!(of(&vars(&format!("[raw_block]\nglobal_illumination_quality = \"{level}\"\n"))), [None, None], "{level}");
+        }
+        assert_eq!(of(&vars("[graphics]\nrt_gi_ultra = true\n")), [Some("1".to_owned()), None]);
+        let set = vars("[raw_block]\nglobal_illumination_quality = \"ultra\"\n[overrides]\nLARP_RT_Q3_PROBES = \"32\"\n");
+        assert_eq!(of(&set), some("1", "32"));
     }
 
     #[test]
