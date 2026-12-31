@@ -1,6 +1,18 @@
 # Changelog
 
-LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.3, 30 December 2026.
+LMB Smoove is our own build of LarpMoreBetter (LMB) 0.8.1, everything added and fixed since the original. Version 1.0.4, 31 December 2026.
+
+## New in 1.0.4
+
+A hotfix for one fault.
+
+- No more flat, dark squares on the sea with ray-traced sun shadows on. They stood round posts and boats and on the line of the horizon, in the sun's glint and beside it. Far water took the sunlight of what lies behind it, the ground of the sea or nothing at all; that is worked out in tiles of 16 x 16 pixels, and a dark one took the sun from the water in it.
+
+**What it gives up:** water beyond the sun's shadow maps, some 75 m away, has all of the sun now, as with ray-traced sun shadows off. Where that sunlight was right, near piers and in shallow water by a far shore, a ray-traced shadow on the water is gone with the squares. Everything solid keeps its ray-traced shadows, and near water its usual ones. `LARP_WATER_SUN_RAYS = "1"` under `[overrides]` in `lmb.toml` brings the old way back, squares and all. Sun rays of the water's own would be the better mend; they are not made yet.
+
+**How sure we are:** looked at in play, the squares are gone. **The first start builds all shaders anew**, which takes some minutes.
+
+Correction to 1.0.3: it said that about one reading in seven of large trees is a detail step off. That was the measurement, not the trees. What stays open is that now and then a tree changes to its finest model only a few metres away.
 
 ## New in 1.0.3
 
@@ -70,6 +82,7 @@ Most of it has been played for one evening only, some of it not at all: see the 
 | 4 | Fixed | Grainy lamp shadows, solid shadows under leaves and fences, tree shadows that lag behind | Not judged |
 | 32 | Fixed | Dots in the sun shadow of a fence while the camera moves | Not judged |
 | 56 | Fixed | Lamp shadows traced in every second pixel wrote the filled pixels to the wrong column | Not judged |
+| 110 | Fixed | Flat, dark squares of 16 x 16 pixels on the sea with ray-traced sun shadows on, round posts and boats, on the horizon and in the sun's glint. Far water took the sunlight of what lies behind it. It has all of the sun now, as with ray-traced sun shadows off; near water keeps its shadows, and so does everything solid | Confirmed |
 | 57 | Fixed | Square holes of 16 x 16 pixels that were possible in the sun's shadow | Not judged |
 | 66 | Better | Every pixel has its own rays for lamp shadows, four at soft edges, and Ray Reconstruction alone smooths them | Not judged |
 | 2 | Fixed | Blurry or flickering sun shadow maps. Only matters when ray-traced sun shadows are on Low | Not judged; partly off here |
@@ -221,7 +234,7 @@ Steps 58, 67, 68, 74 and 77 give way by themselves while memory is short.
 
 ## Known and still open
 
-- Now and then a tree that changes to its finest model only a few metres away. About one reading in seven of large trees is a step off, mostly too coarse (step 106 did not end that).
+- Now and then a tree that changes to its finest model only a few metres away. The cause is not known.
 - A mirror whose picture flashes, and stutters while one walks.
 - Trails behind people, and construction mesh that boils: step 78 is meant to settle both.
 - White parts of clouds that vanish when the camera turns.
@@ -260,6 +273,7 @@ Since step 81 they are in the program: choose the preset **It's Over (High End P
 | 28 December 2026 | 85 to 95 | Trees and bushes in the water, strip lights on boats and cars, room for plants and objects, textures at the right level, houses with strings of lights, RCAS (1.0.1) |
 | 29 December 2026 | 96 to 101 | Glass towers and rooms that flash, white roads in reflections, data of glass and water (1.0.2) |
 | 30 December 2026 | 102 to 106 | Trees that vanish while driving, detail of small trees and bushes, two more levels of bounced light, the frame rate scripts hear, less work for raw reflections (1.0.3) |
+| 31 December 2026 | 110 | The squares on the sea (1.0.4). 107 to 109 were tried and taken out again |
 
 Step 10 is documentation only.
 

@@ -134,6 +134,7 @@ const DATA_SOURCES: &[&str] = &[
     "emit/by_hash/sound_legacy_muls.rs",
     "emit/by_hash/stripped_gone.rs",
     "emit/by_hash/tiled_shadow_pairs.rs",
+    "emit/by_hash/water_sun.rs",
     "emit/by_hash/tune_table_entries.rs",
     "emit/by_hash/whole.rs",
     "emit/join/hdr_footage_ictcp.ll",

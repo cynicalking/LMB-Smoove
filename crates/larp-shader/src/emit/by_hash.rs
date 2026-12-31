@@ -77,6 +77,18 @@ const GI_ULTRA_PROBES: &[Code] = include!("by_hash/gi_ultra_probes.rs");
 /// (from Fidelity).
 const PROBE_WORD_WRITERS: &[Code] = include!("by_hash/probe_words.rs");
 
+/// Far water takes the sun as it does with the sun's rays off: no dark squares on the sea.
+const WATER_SUN: &[Code] = include!("by_hash/water_sun.rs");
+
+/// `LARP_WATER_SUN_RAYS=1`: far water reads the rays' picture of what lies behind it, as the title does ([`WATER_SUN`]).
+fn water_sun_rays_as_title() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_WATER_SUN_RAYS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// The rules of [`CODE`], [`GI_ULTRA_PROBES`] and [`PROBE_WORD_WRITERS`] for a program's GFX10
 /// code as stored, on this host, in the tables' order: a program may have several, each a
 /// stretch of its own.
@@ -88,6 +100,7 @@ fn code_rules_keyed(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code>
     CODE.iter()
         .chain(GI_ULTRA_PROBES)
         .chain(PROBE_WORD_WRITERS)
+        .chain(if water_sun_rays_as_title() { &[] } else { WATER_SUN })
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
