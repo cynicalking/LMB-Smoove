@@ -10,9 +10,14 @@
 //! in the title's table of trees and plants with a full model, 801 kinds where the list has 403. The last model keeps
 //! its room, and a pass that has not the models for a factor gets the next smaller one.
 //!
-//! What is smaller than a tree gets less: with a radius under [`TREE_FROM`] at most one and a half times as far
-//! (`LARP_PLANT_DETAIL`, `1` .. `8`). In dense green most of what stands there is that small, the ground covered grows
-//! with the square of the factor, and a bush at 15 m is no larger in the picture than a palm at 70.
+//! What is smaller than a tree has numbers of its own, never more than the trees': small trees and palms, with a radius
+//! under [`TREE_FROM`], four times (`LARP_SMALL_TREE_DETAIL`), bushes and plants, under [`SMALL_FROM`], two and a half
+//! times (`LARP_PLANT_DETAIL`; `1` .. `8` both). In dense green most of what stands there is that small, and the ground
+//! covered grows with the square of the factor. (Both had one and a half until step 105; a city street has as many of
+//! them as of trees, and they changed their models 15 to 45 m in front of the player.)
+//!
+//! In some passes a model has nothing to draw, and the title says "no model" for them. That is no failure: asked again
+//! with a smaller factor it gave the next coarser one, in front of the player ([`none_here`]; `LARP_TREE_PASSES=0`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,27 +67,59 @@ fn asked(value: Option<&str>) -> Option<f32> {
     }
 }
 
-/// The radius from which on a plant counts as a tree, in metres: some 5 m tall.
+/// The radius from which on a plant counts as a tree, in metres: some 6 m tall; and as a small tree: some 3 m.
 const TREE_FROM: f32 = 3.0;
-const PLANTS: f32 = 1.5;
+const SMALL_FROM: f32 = 1.5;
+const SMALL_TREES: f32 = 4.0;
+const PLANTS: f32 = 2.5;
 /// In a thing: the radius of the sphere round it (the collector of the ray-traced scenes reads it there too,
 /// title+0x32635f6).
 const RADIUS: usize = 0xF0;
 
-/// The largest factor for what is smaller than a tree, by `LARP_PLANT_DETAIL`.
-fn plants_asked(value: Option<&str>) -> f32 {
-    value.and_then(|v| v.trim().parse().ok()).filter(|n: &f32| n.is_finite()).unwrap_or(PLANTS).clamp(1.0, 8.0)
+/// The largest factor for what is smaller than a tree.
+fn smaller_asked(value: Option<&str>, without: f32) -> f32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|n: &f32| n.is_finite()).unwrap_or(without).clamp(1.0, 8.0)
 }
 
-fn plants() -> f32 {
-    static PLANTS: OnceLock<f32> = OnceLock::new();
-    *PLANTS.get_or_init(|| plants_asked(std::env::var("LARP_PLANT_DETAIL").ok().as_deref()))
+/// The factors for small trees and for plants, by `LARP_SMALL_TREE_DETAIL` and `LARP_PLANT_DETAIL`.
+fn smaller() -> [f32; 2] {
+    static SMALLER: OnceLock<[f32; 2]> = OnceLock::new();
+    *SMALLER.get_or_init(|| {
+        [("LARP_SMALL_TREE_DETAIL", SMALL_TREES), ("LARP_PLANT_DETAIL", PLANTS)]
+            .map(|(name, without)| smaller_asked(std::env::var(name).ok().as_deref(), without))
+    })
 }
 
 /// The factor for a plant of this radius where a tree has `tree`. One whose radius makes no sense counts as a tree.
 #[inline]
-fn by_size(tree: f32, radius: f32, plants: f32) -> f32 {
-    if radius > 0.0 && radius < TREE_FROM { tree.min(plants) } else { tree }
+fn by_size(tree: f32, radius: f32, [small, plants]: [f32; 2]) -> f32 {
+    if !(radius > 0.0 && radius < TREE_FROM) {
+        tree
+    } else if radius < SMALL_FROM {
+        tree.min(plants)
+    } else {
+        tree.min(small)
+    }
+}
+
+/// Whether the title looks up, for a pass of this kind, which models have anything to draw in it (title+0x6e1b2): then no
+/// model at all is its answer, and not a factor it cannot do.
+fn looks_up(kind: u32) -> bool {
+    matches!(kind, 0x16..=0x1C | 0x23 | 0x30 | 0x41..=0x53 | 0x55)
+}
+
+fn passes() -> bool {
+    static PASSES: OnceLock<bool> = OnceLock::new();
+    *PASSES.get_or_init(|| !matches!(std::env::var("LARP_TREE_PASSES").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no")))
+}
+
+/// Whether "no model" for this group in this pass is what the title means to say.
+///
+/// # Safety
+/// The arguments of [`bounds`].
+unsafe fn none_here(obj: Ptr, entity: Ptr, pass: Ptr) -> bool {
+    // (The places are those the title's own function reads: title+0x6e156, +0x6e193, +0x6e1b6.)
+    passes() && unsafe { field::<u8>(entity, 0x94) & 3 == 0 && field::<usize>(obj, 0x218) != 0 && looks_up(field::<u32>(pass, 8)) }
 }
 
 fn ours() -> Option<f32> {
@@ -167,7 +204,7 @@ unsafe fn factor(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> f32 {
                 return 1.0;
             }
         }
-        let k = if ours.is_some() { by_size(k, field(obj, RADIUS), plants()) } else { k };
+        let k = if ours.is_some() { by_size(k, field(obj, RADIUS), smaller()) } else { k };
         let d = field::<[f32; 4]>(mesh, 0x70);
         best_fit(&d, last as usize, k)
     }
@@ -218,7 +255,7 @@ unsafe extern "win64" fn bounds(obj: Ptr, entity: Ptr, pass: Ptr, scale: f32, ma
             let k = factor(base, obj, field(obj, 8), last);
             for k in down_from(k).filter(|k| (scale * k).is_finite()) {
                 original(obj, entity, pass, scale * k, mask);
-                if mask.read_unaligned() & 31 != 0 {
+                if mask.read_unaligned() & 31 != 0 || none_here(obj, entity, pass) {
                     return;
                 }
             }
@@ -364,7 +401,7 @@ unsafe fn install_at(base: usize) -> anyhow::Result<bool> {
     }
     BASE.store(base, Ordering::Release);
     let ours = ours();
-    tracing::info!(high = requested(1.5, ours), ultra = requested(2.0, ours), listed_only = ours.is_none(), "trees: detailed models of trees and plants reach this many times as far (LARP_TREE_DETAIL)");
+    tracing::info!(high = requested(1.5, ours), ultra = requested(2.0, ours), small_trees = smaller()[0], plants = smaller()[1], passes = passes(), listed_only = ours.is_none(), "trees: detailed models of trees and plants reach this many times as far (LARP_TREE_DETAIL, LARP_SMALL_TREE_DETAIL, LARP_PLANT_DETAIL, LARP_TREE_PASSES)");
     Ok(true)
 }
 
@@ -374,12 +411,27 @@ mod tests {
 
     #[test]
     fn a_bush_gets_less_than_a_tree() {
-        assert_eq!([8.0, 3.0, 2.9, 0.4].map(|radius| by_size(4.0, radius, PLANTS)), [4.0, 4.0, 1.5, 1.5]);
-        assert_eq!([0.0, -1.0, f32::NAN, f32::INFINITY].map(|radius| by_size(4.0, radius, PLANTS)), [4.0; 4], "no radius");
-        assert_eq!(by_size(1.5, 1.0, 8.0), 1.5, "never more than a tree");
-        assert_eq!([None, Some("x"), Some("0"), Some("2"), Some("99")].map(plants_asked), [PLANTS, PLANTS, 1.0, 2.0, 8.0]);
+        let ours = [SMALL_TREES, PLANTS];
+        assert_eq!([8.0, 3.0, 2.9, 1.5, 1.4, 0.4].map(|radius| by_size(6.0, radius, ours)), [6.0, 6.0, 4.0, 4.0, 2.5, 2.5]);
+        assert_eq!([0.0, -1.0, f32::NAN, f32::INFINITY].map(|radius| by_size(4.0, radius, ours)), [4.0; 4], "no radius");
+        assert_eq!([1.0, 2.0].map(|radius| by_size(1.5, radius, [8.0; 2])), [1.5; 2], "never more than a tree");
+        assert_eq!([None, Some("x"), Some("0"), Some("2"), Some("99")].map(|v| smaller_asked(v, PLANTS)), [PLANTS, PLANTS, 1.0, 2.0, 8.0]);
         // At 1 there is nothing to look for, and at 1.5 the kinds that have room for it get it.
         assert_eq!([1.0, 1.5].map(|k| best_fit(&[10.0, 20.0, 45.0, 0.0], 2, k)), [1.0, 1.5]);
+    }
+
+    #[test]
+    fn no_model_is_an_answer_only_where_the_title_looks_it_up() {
+        let (mut obj, mut entity, mut pass) = ([0u8; 0x220], [0u8; 0x98], [0u8; 0x10]);
+        let mut says = |looks: u64, flags: u8, kind: u32| {
+            obj[0x218..].copy_from_slice(&looks.to_le_bytes());
+            entity[0x94] = flags;
+            pass[8..12].copy_from_slice(&kind.to_le_bytes());
+            unsafe { none_here(obj.as_ptr(), entity.as_ptr(), pass.as_ptr()) }
+        };
+        assert!(says(1, 0, 0x16) && says(1, 0xFC, 0x53) && says(1, 0, 0x41));
+        assert!(!says(0, 0, 0x16) && !says(1, 1, 0x16) && !says(1, 0, 0x1D) && !says(1, 0, 0x15));
+        assert_eq!((0..0x100).filter(|&kind| looks_up(kind)).count(), 7 + 1 + 1 + 19 + 1);
     }
 
     #[test]

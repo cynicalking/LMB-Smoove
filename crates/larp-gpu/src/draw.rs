@@ -1075,6 +1075,16 @@ struct BindCache {
     stage_values: [Vec<u32>; 2],
 }
 
+/// `LARP_RR_VIEW_QUERY=1`: Windows is asked about the memory before each slot [`State::raw_view`] reads, as up to step 103.
+fn raw_view_query() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(std::env::var("LARP_RR_VIEW_QUERY").ok().as_deref().map(str::trim), Some("1" | "true" | "on" | "yes"));
+        tracing::info!("raw reflections: Windows is asked about the title's view heap {} (LARP_RR_VIEW_QUERY)", if on { "before each read" } else { "once for each stretch" });
+        on
+    })
+}
+
 fn fast_bind_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -8674,7 +8684,14 @@ impl State {
             return None;
         };
         let handle = crate::rrhit::checked_descriptor_handle(*base, dwords, heap_start, heap_end)?;
-        let view = crate::descriptor::view_safe(handle, heap.owns_memory())?;
+        let known = if raw_view_query() {
+            heap.owns_memory()
+        } else if heap.readable(handle, (heap_start, heap_end)) {
+            true
+        } else {
+            return None;
+        };
+        let view = crate::descriptor::view_safe(handle, known)?;
         Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
     }
 
@@ -14160,7 +14177,8 @@ impl State {
             } else if parts.is_some() {
                 ran_compute = true;
                 let hash = p.stages.first().map_or("", |stage| stage.shader.hash.as_str());
-                match indirect_bound_split(list, (&args.buffer, offset), hash) {
+                let n_parts = split_n.unwrap_or(crate::indirect::SPLIT).max(crate::indirect::SPLIT);
+                match indirect_bound_split(list, (&args.buffer, offset), hash, n_parts) {
                     Some((buf, at)) => (Some(buf), at, stride),
                     None => {
                         why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -14514,8 +14532,8 @@ fn stage_heap_structures(list: &HostList, hash: &str) -> bool {
 }
 
 #[inline(never)]
-fn indirect_bound_split(list: &HostList, source: (&ID3D12Resource, u64), hash: &str) -> Option<(ID3D12Resource, u64)> {
-    crate::indirect::bound_split(list, source, hash)
+fn indirect_bound_split(list: &HostList, source: (&ID3D12Resource, u64), hash: &str, parts: u32) -> Option<(ID3D12Resource, u64)> {
+    crate::indirect::bound_split(list, source, hash, parts)
 }
 
 #[inline(never)]

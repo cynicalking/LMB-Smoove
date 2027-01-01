@@ -52,6 +52,7 @@ The BUILD.txt file is a text file that is included in Windows archived files tha
 | Beer 0.15.5 (GPL-3.0-or-later) | `crates/larp-gpu/src/indirect.rs` | 24 more programs run in parts past 65,535 groups |
 | Beer 0.15.5 (GPL-3.0-or-later) | `crates/larp-gpu/src/descriptor/stage.rs` | Tables of a single row shown to the card with their end |
 | 808squigg's Fidelity on Hustler, build 5 (GPL-3.0-or-later) | `shaders/replace/559d9f0184e15fe3.compute.hlsl` | The filled column of the lamps' checkerboard shadows in its own place |
+| 808squigg's Fidelity on Hustler, build 10 (GPL-3.0-or-later) | `crates/larp-game/src/settings.rs`, `crates/larp-hle/src/settings/lmb_config.rs`, `crates/larp-gpu/src/indirect.rs` (`ProbeTrace`) | The two levels of bounced light above High, and which four programs need their dispatches in parts for them. How many parts, and the count on the card, are ours |
 | nerofrizzy's Whiskey 0.1.1, by way of Kelvaroq and Fidelity on Hustler (GPL-3.0-or-later) | `crates/larp-shader/src/emit/by_hash/code.rs` (`CS_DepthProcessingHBO`) | The two counts of a sun shadow tile held to four bits each |
 | Suspect 2.2.1 (GPL-3.0-or-later), after larp-more-better's pull request 673 | `crates/larp-gpu/src/cardmem/outputdetail.rs` | The giving way of distant textures' detail while memory is short |
 | Beer 0.15.5 (GPL-3.0-or-later) | `crates/larp-hle/src/modules/dstorage.rs` | Textures read at the normal disk priority |
@@ -63,6 +64,9 @@ The BUILD.txt file is a text file that is included in Windows archived files tha
 | 808squigg's Fidelity on Hustler, build 5, after Kelvaroq-Resurrectum build 21, sov87 and Hyperport (GPL-3.0-or-later) | `shaders/replace/lamp-rays/` | Lamp shadows with every pixel's own rays for Ray Reconstruction |
 | 808squigg's Fidelity on Hustler (GPL-3.0-or-later) | `crates/larp-settings-core/src/guide.rs`, `crates/larp-ingame-ui/src/settings.rs` | Which of the title's settings nothing reads and which levels are alike; its launcher as the model for the pages |
 | Beer 0.15.5 (GPL-3.0-or-later) | `crates/larp-settings-core/src/guide.rs` | The measured costs of the upscaler's modes and of Ray Reconstruction |
+| LarpSandwich Native (GPL-3.0-or-later) | `apps/larp/src/tree_reach.rs`, `real_houses` in `apps/larp/src/hooks.rs` | Trees as models farther out, kept so as the map ties them to their pictures; real buildings farther out |
+| Beer 0.15.6 (GPL-3.0-or-later) | `crates/larp-gpu/src/descriptor.rs` (`readable`), `safecopy.rs` (`readable_region`), `draw.rs` (`raw_view`) | Windows asked once for each stretch of a view heap, not before each read |
+| Coroq, by way of Suspect 3.2.0 (GPL-3.0-or-later) | `apps/larp/src/script_rate.rs` | The frame rate the game tells its scripts without a limit |
 | Tequila 0.8.2-rc3, mayathaim-hue (GPL-3.0-or-later) | `apps/larp/src/steady_areas.rs` | Places that scripts name now and then stay named in between |
 | Darner, trustno1-coder, and Tequila 0.8.2-rc3 (GPL-3.0-or-later) | `apps/larp/src/object_room.rs` | More places for the things that are there in full |
 | Fidelity on Hustler, 808squigg (GPL-3.0-or-later) | `crates/larp-shader/src/emit/lower.rs` (`fi_quad_branches`) | Swaps between the pixels of a block behind a branch |

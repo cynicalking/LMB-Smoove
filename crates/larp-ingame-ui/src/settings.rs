@@ -580,6 +580,7 @@ fn raw_note(id: SettingId) -> Option<&'static [&'static str]> {
         SettingId::RawVrsEnabled => &["Careful: blocky, smeared places, most of all with DLSS.", "Leave it off."],
         SettingId::RawDeepsurfaceQuality => &["Careful: Ultra can flicker on sand and mud.", "High is safe."],
         SettingId::RawShadowAlphaShadowQuality => &["Take High: Ultra is only half its size.", "Shadows of glass and leaves in the shadow maps."],
+        SettingId::RawGlobalIlluminationQuality => &["Light probes every 32 pixels at High, 16 at Higher, 8 at Ultra.", "Costly above High. Takes effect the next time the game starts."],
         SettingId::RawBvhQuality => &["Below Ultra+ thin shadows can flicker in full streets.", "Takes effect the next time the game starts."],
         SettingId::RawRtDirectionalShadows | SettingId::RawRtLocalShadows => &["Low is off; Medium, High and Ultra are the same.", "The biggest shadow setting, in looks and in cost."],
         SettingId::RawLightingQuality | SettingId::RawAlphaTransmission | SettingId::RawShadowGrassShadows | SettingId::RawWaterLightingQuality => {
@@ -1263,8 +1264,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Improves the quality of ray-traced indirect light.",
-            "Uses more GPU time and video memory. Restart to apply.",
+            "Not needed any more: Higher and Ultra bring it along.",
+            "They are under Global illumination quality.",
         ],
     },
     SettingSpec {
@@ -2041,7 +2042,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: true,
         when: When::Start,
         control: Control::Choice,
-        options: &["Game default", "Low", "Medium", "High", "Ultra"],
+        options: &["Game default", "Low", "Medium", "High", "Higher", "Ultra"],
         default: 0,
         blurb: ["Engine field 0x4a8; Game default leaves it.", "Takes effect the next time the game starts."],
     },

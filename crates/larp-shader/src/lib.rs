@@ -127,6 +127,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PROMO_CBV_ULDC",
     "LARP_PROMO_WINDOW",
     "LARP_QUAD_BRANCHES",
+    "LARP_WATER_SUN_RAYS",
     "LARP_ULDC_COMPUTE_ONLY",
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
@@ -264,7 +265,7 @@ fn normalize_switch_value(name: &str, raw_os: std::ffi::OsString, opt_active: &s
                 .then(|| b"0".to_vec())
         }
         // Default-OFF switch using `parse_bool_env(..., false)`.
-        "LARP_CS_CANON_ROOT" => {
+        "LARP_CS_CANON_ROOT" | "LARP_WATER_SUN_RAYS" => {
             matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
                 .then(|| b"1".to_vec())
         }

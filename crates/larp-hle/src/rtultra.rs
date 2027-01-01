@@ -244,6 +244,9 @@ fn rr_denoiser() -> RrDenoiser {
     *ASKED.get_or_init(|| parse_rr_denoiser(std::env::var("LARP_RR_DENOISER").ok().as_deref()))
 }
 
+/// The probes of the title's highest level: how many pixels apart, how many to a cell, their scale. `LARP_RT_Q3_PROBES`; the
+/// levels Higher and Ultra set 16 and 8 (`settings::lmb_config`), which are the title's own row and Fidelity's `higher`
+/// (`engine/reflections.rs`, after larp-rt-ultra by sov87, aqu1nex and Nerr; GPL-3.0). 32 has High's probes with all else of Ultra.
 fn q3_probes() -> (i32, i32, f32) {
     static P: OnceLock<(i32, i32, f32)> = OnceLock::new();
     *P.get_or_init(|| match std::env::var("LARP_RT_Q3_PROBES").as_deref().map(str::trim) {
@@ -412,7 +415,11 @@ unsafe fn guard_q3(base: usize) -> u32 {
 unsafe fn sync_upscale(base: usize) {
     // Some lighting lists pass 65,535 groups only on the full grid: at the highest light level, and at every level
     // while raw reflections run the lower ones on it.
-    larp_gpu::rrhit::set_top_light(crate::rrtitle::armed() || unsafe { read::<i32>(base, GI_TIER) } >= 3);
+    let level = unsafe { read::<i32>(base, GI_TIER) };
+    larp_gpu::rrhit::set_top_light(crate::rrtitle::armed() || level >= 3);
+    // The rays of the bounced light go by how many probes there are.
+    let apart = usize::try_from(level).ok().filter(|&level| level < 4).map_or(0, |level| unsafe { read::<i32>(base, ROWS + level * ROW) });
+    larp_gpu::rrhit::set_probe_spacing(u32::try_from(apart).unwrap_or(0));
     if crate::rrtitle::armed() {
         larp_gpu::rrhit::set_full_res_reflections(true);
         return;

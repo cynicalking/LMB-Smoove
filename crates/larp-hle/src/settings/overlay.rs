@@ -984,7 +984,10 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
             }
             let live = raw_live(s, id).and_then(|o| {
                 let token = *id.canon()?.tokens.get(usize::from(v))?;
-                Some((o, pick_of(s, o, Some(token).filter(|t| !t.is_empty())).ok()?))
+                let pick = pick_of(s, o, Some(token).filter(|t| !t.is_empty())).ok()?;
+                // (The bounced light above High is set up as the game starts.)
+                let above_high = s.opts[o].def.key == "global_illumination_quality" && pick.is_some_and(|i| s.opts[o].def.choices[i].value > 2.0);
+                (!above_high).then_some((o, pick))
             });
             s.store.canon_edits.insert(id.index(), v);
             let Some((o, pick)) = live else {

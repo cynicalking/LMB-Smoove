@@ -238,6 +238,12 @@ const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c(
 /// Ray-tracing BVH structure levels including the hidden PC fifth tier (`ultra+` = 4, full-detail meshes).
 const QUALITY_BVH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
 
+/// [`QUALITY`] and `higher` for the bounced light alone: the title's ultra with a quarter of its probes ([`GI_HIGHER`]).
+const QUALITY_GI: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("higher", GI_HIGHER), c("ultra", 3.0)];
+/// The bounced light's `higher`, a number of ours that no field of the title holds: it is given ultra's, and the row of that
+/// level has other probes (`larp_hle::rtultra`). From Fidelity on Hustler (`larp-game`, 808squigg; GPL-3.0-or-later).
+pub const GI_HIGHER: f64 = 2.5;
+
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
@@ -882,7 +888,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ambient_lighting_quality", "Ambient lighting quality", "Quality of the ambient lighting.", 0x494, Kind::I32, QUALITY, When::Reset),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    untested("global_illumination_quality", "Global illumination quality", "Light that surfaces give back: a probe every 32 pixels at high, 16 at higher, 8 at ultra. Higher and ultra count from the next start.", 0x4a8, Kind::I32, QUALITY_GI, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),

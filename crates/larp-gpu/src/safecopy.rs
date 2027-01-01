@@ -741,22 +741,25 @@ pub(crate) struct Aligned16(pub(crate) [u8; 16]);
 /// `title_memory_reading_now`) before touching `src`, preventing `STATUS_GUARD_PAGE_VIOLATION`.
 #[cfg(target_arch = "x86_64")]
 fn is_committed_readable_non_guard(src: usize, len: usize) -> bool {
+    readable_region(src).is_some_and(|(_, region_end)| src.checked_add(len).is_some_and(|end| end <= region_end))
+}
+
+/// The pages around `src` that Windows describes as one: start and end, if they are committed, readable and not guarded.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn readable_region(src: usize) -> Option<(usize, usize)> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
         PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
         PAGE_WRITECOPY, VirtualQuery,
     };
-    let Some(end) = src.checked_add(len) else {
-        return false;
-    };
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: `mbi` is owned stack storage; `VirtualQuery` does not dereference `src`.
     let got = unsafe { VirtualQuery(src as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
     if got < std::mem::size_of::<MEMORY_BASIC_INFORMATION>() || mbi.State != MEM_COMMIT {
-        return false;
+        return None;
     }
     if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
-        return false;
+        return None;
     }
     const READABLE: u32 = PAGE_READONLY
         | PAGE_READWRITE
@@ -765,13 +768,11 @@ fn is_committed_readable_non_guard(src: usize, len: usize) -> bool {
         | PAGE_EXECUTE_READWRITE
         | PAGE_EXECUTE_WRITECOPY;
     if (mbi.Protect & READABLE) == 0 {
-        return false;
+        return None;
     }
     let region_base = mbi.BaseAddress as usize;
-    let Some(region_end) = region_base.checked_add(mbi.RegionSize) else {
-        return false;
-    };
-    src >= region_base && end <= region_end
+    let region_end = region_base.checked_add(mbi.RegionSize)?;
+    (region_base..region_end).contains(&src).then_some((region_base, region_end))
 }
 
 pub(crate) fn read_16_aligned_safe(src: *const u8, dst: &mut Aligned16, own_memory: bool) -> bool {
